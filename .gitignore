@@ -216,3 +216,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- EventHorizon project ---
+# Persistent state directory (sqlite DB + encryption key) and local compose overrides.
+/data/
+docker-compose.yaml
+*.sqlite3

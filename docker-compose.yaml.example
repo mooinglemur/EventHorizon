@@ -1,0 +1,35 @@
+# Copy to docker-compose.yaml and fill in a .env (see .env.example) alongside it.
+# Compose reads that .env for the ${...} substitutions below.
+#
+#   cp docker-compose.yaml.example docker-compose.yaml
+#   cp .env.example .env      # then edit .env
+#   docker compose up -d --build
+#
+# All persistent state (sqlite DB + the auto-generated encryption key) is kept in the single
+# ./data mount, which is gitignored. Back up that directory to preserve bindings and the key.
+
+services:
+  eventhorizon:
+    build: .
+    image: eventhorizon:latest
+    restart: unless-stopped
+    environment:
+      # --- required ---
+      DISCORD_TOKEN: "${DISCORD_TOKEN:?set DISCORD_TOKEN in .env}"
+      # Bootstrap super-admin user id(s); set at least one to configure the bot on a fresh install.
+      AP_SUPER_ADMIN_IDS: "${AP_SUPER_ADMIN_IDS:?set AP_SUPER_ADMIN_IDS in .env}"
+      # --- optional / deployment config ---
+      DISCORD_GUILD_ID: "${DISCORD_GUILD_ID:-}"
+      # Optional first-run seed only; roles are managed at runtime via /ap grant afterwards.
+      AP_PRIVILEGED_ROLE_IDS: "${AP_PRIVILEGED_ROLE_IDS:-}"
+      AP_FORUM_CHANNEL_IDS: "${AP_FORUM_CHANNEL_IDS:-}"
+      LOBBY_API_BASE: "${LOBBY_API_BASE:-https://ap-lobby.ionium.us}"
+      LOBBY_API_KEY: "${LOBBY_API_KEY:-}"
+      AP_BOT_SLOT_NAME: "${AP_BOT_SLOT_NAME:-EventHorizon}"
+      # FERNET_KEY is optional: leave it unset to have a key generated and persisted under /data.
+      # Set it here only if you want the key held outside the data volume.
+      FERNET_KEY: "${FERNET_KEY:-}"
+      # Data dir inside the container; matches the volume mount below. Usually leave as-is.
+      EVENTHORIZON_DATA_DIR: /data
+    volumes:
+      - ./data:/data
