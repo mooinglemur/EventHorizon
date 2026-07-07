@@ -16,12 +16,10 @@ services:
     environment:
       # --- required ---
       DISCORD_TOKEN: "${DISCORD_TOKEN:?set DISCORD_TOKEN in .env}"
-      # Bootstrap super-admin user id(s); set at least one to configure the bot on a fresh install.
-      AP_SUPER_ADMIN_IDS: "${AP_SUPER_ADMIN_IDS:?set AP_SUPER_ADMIN_IDS in .env}"
       # --- optional / deployment config ---
-      DISCORD_GUILD_ID: "${DISCORD_GUILD_ID:-}"
-      # Optional first-run seed only; roles are managed at runtime via /ap grant afterwards.
-      AP_PRIVILEGED_ROLE_IDS: "${AP_PRIVILEGED_ROLE_IDS:-}"
+      # Optional global super-admins. Not required: the inviter becomes each server's initial admin.
+      AP_SUPER_ADMIN_IDS: "${AP_SUPER_ADMIN_IDS:-}"
+      # Admins & roles are per-guild and managed at runtime (no guild id, no seed).
       AP_FORUM_CHANNEL_IDS: "${AP_FORUM_CHANNEL_IDS:-}"
       LOBBY_API_BASE: "${LOBBY_API_BASE:-https://ap-lobby.ionium.us}"
       LOBBY_API_KEY: "${LOBBY_API_KEY:-}"

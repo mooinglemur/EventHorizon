@@ -8,13 +8,11 @@ from dataclasses import dataclass, replace
 
 import aiosqlite
 
-# settings keys holding the JSON list of privileged role ids, namespaced per guild
-# (runtime-managed via /ap grant): "privileged_role_ids:<guild_id>".
+# Per-guild id-set settings, stored as JSON under "<prefix><guild_id>":
+#   privileged_role_ids:<guild_id>  -> role ids allowed to use /ap   (runtime, via /ap grant)
+#   guild_admins:<guild_id>         -> user ids who administer the bot in that guild
 _PRIVILEGED_ROLES_PREFIX = "privileged_role_ids:"
-
-
-def _priv_roles_key(guild_id: int) -> str:
-    return f"{_PRIVILEGED_ROLES_PREFIX}{guild_id}"
+_GUILD_ADMINS_PREFIX = "guild_admins:"
 
 
 class Source(str, enum.Enum):
@@ -213,28 +211,44 @@ class BindingStore:
         )
         await self._conn.commit()
 
-    async def get_privileged_role_ids(self, guild_id: int) -> set[int] | None:
-        """Return a guild's persisted privileged role ids, or None if never set (unseeded)."""
-        raw = await self.get_setting(_priv_roles_key(guild_id))
-        if raw is None:
-            return None
-        return {int(x) for x in json.loads(raw)}
+    # -- per-guild id sets (generic over a key prefix) -------------------
 
-    async def set_privileged_role_ids(self, guild_id: int, ids: set[int]) -> None:
-        await self.set_setting(_priv_roles_key(guild_id), json.dumps(sorted(ids)))
+    async def _get_guild_id_set(self, prefix: str, guild_id: int) -> set[int] | None:
+        raw = await self.get_setting(f"{prefix}{guild_id}")
+        return {int(x) for x in json.loads(raw)} if raw is not None else None
 
-    async def get_all_privileged_role_ids(self) -> dict[int, set[int]]:
-        """Return every guild's persisted privileged role set (for startup load)."""
+    async def _set_guild_id_set(self, prefix: str, guild_id: int, ids: set[int]) -> None:
+        await self.set_setting(f"{prefix}{guild_id}", json.dumps(sorted(ids)))
+
+    async def _get_all_guild_id_sets(self, prefix: str) -> dict[int, set[int]]:
         async with self._conn.execute(
-            "SELECT key, value FROM settings WHERE key LIKE ?",
-            (_PRIVILEGED_ROLES_PREFIX + "%",),
+            "SELECT key, value FROM settings WHERE key LIKE ?", (prefix + "%",)
         ) as cur:
             rows = await cur.fetchall()
-        out: dict[int, set[int]] = {}
-        for row in rows:
-            guild_id = int(row["key"][len(_PRIVILEGED_ROLES_PREFIX):])
-            out[guild_id] = {int(x) for x in json.loads(row["value"])}
-        return out
+        return {
+            int(row["key"][len(prefix):]): {int(x) for x in json.loads(row["value"])}
+            for row in rows
+        }
+
+    # privileged roles (per guild)
+    async def get_privileged_role_ids(self, guild_id: int) -> set[int] | None:
+        return await self._get_guild_id_set(_PRIVILEGED_ROLES_PREFIX, guild_id)
+
+    async def set_privileged_role_ids(self, guild_id: int, ids: set[int]) -> None:
+        await self._set_guild_id_set(_PRIVILEGED_ROLES_PREFIX, guild_id, ids)
+
+    async def get_all_privileged_role_ids(self) -> dict[int, set[int]]:
+        return await self._get_all_guild_id_sets(_PRIVILEGED_ROLES_PREFIX)
+
+    # per-guild bot admins (users)
+    async def get_guild_admin_ids(self, guild_id: int) -> set[int] | None:
+        return await self._get_guild_id_set(_GUILD_ADMINS_PREFIX, guild_id)
+
+    async def set_guild_admin_ids(self, guild_id: int, ids: set[int]) -> None:
+        await self._set_guild_id_set(_GUILD_ADMINS_PREFIX, guild_id, ids)
+
+    async def get_all_guild_admin_ids(self) -> dict[int, set[int]]:
+        return await self._get_all_guild_id_sets(_GUILD_ADMINS_PREFIX)
 
 
 def with_updates(binding: Binding, **changes) -> Binding:

@@ -277,30 +277,76 @@ class APCog(commands.Cog):
         hint = f" Next: set {' and '.join(needs)}." if needs else ""
         await interaction.response.send_message(f"Bound. {note}{hint}", ephemeral=True)
 
-    # ================= Access control (super-admin only) =================
+    # ================= Access control (guild admins) =================
 
-    async def _require_super_admin(self, interaction: discord.Interaction) -> bool:
-        if self.bot.is_super_admin(interaction.user):
+    async def _require_guild_admin(self, interaction: discord.Interaction) -> bool:
+        if interaction.guild_id is None:
+            await interaction.response.send_message("Run this in a server.", ephemeral=True)
+            return False
+        if self.bot.is_guild_admin(interaction.user, interaction.guild_id):
             return True
         await interaction.response.send_message(
-            "Only a super-admin (AP_SUPER_ADMIN_IDS) can manage privileged roles.", ephemeral=True
+            "Only a bot admin for this server (or a global super-admin) can do that.", ephemeral=True
         )
         return False
 
-    @ap.command(name="grant", description="Grant a role permission to use /ap here (super-admin only).")
+    @ap.command(name="admin_add", description="Add a bot admin for this server (admins only).")
+    @app_commands.describe(user="User to grant bot-admin (can manage roles and admins here)")
+    async def admin_add(self, interaction: discord.Interaction, user: discord.User) -> None:
+        if not await self._require_guild_admin(interaction):
+            return
+        await self.bot.add_guild_admin(interaction.guild_id, user.id)
+        await interaction.response.send_message(
+            f"Added {user.mention} as a bot admin for this server.", ephemeral=True
+        )
+
+    @ap.command(name="admin_remove", description="Remove a bot admin for this server (admins only).")
+    @app_commands.describe(user="User to remove from this server's bot admins")
+    async def admin_remove(self, interaction: discord.Interaction, user: discord.User) -> None:
+        if not await self._require_guild_admin(interaction):
+            return
+        admins = self.bot.guild_admin_ids.get(interaction.guild_id, set())
+        # Guard against locking the server out: don't remove the last admin unless a super-admin exists.
+        if admins == {user.id} and not self.bot.config.super_admin_ids:
+            await interaction.response.send_message(
+                "That's the last bot admin and there are no super-admins — add another admin first "
+                "so the server doesn't get locked out.",
+                ephemeral=True,
+            )
+            return
+        await self.bot.remove_guild_admin(interaction.guild_id, user.id)
+        await interaction.response.send_message(
+            f"Removed {user.mention} as a bot admin for this server.", ephemeral=True
+        )
+
+    @ap.command(name="admins", description="List this server's bot admins.")
+    async def admins(self, interaction: discord.Interaction) -> None:
+        if interaction.guild_id is None:
+            await interaction.response.send_message("Run this in a server.", ephemeral=True)
+            return
+        admin_ids = sorted(self.bot.guild_admin_ids.get(interaction.guild_id, set()))
+        supers = sorted(self.bot.config.super_admin_ids)
+        admins = ", ".join(f"<@{a}>" for a in admin_ids) or "(none)"
+        await interaction.response.send_message(
+            f"**Bot admins (this server):** {admins}\n"
+            f"**Super-admins (global):** {', '.join(f'<@{s}>' for s in supers) or '(none)'}",
+            ephemeral=True,
+        )
+
+    @ap.command(name="grant", description="Grant a role permission to use /ap here (admins only).")
     @app_commands.describe(role="Role whose members may use /ap commands in this server")
     async def grant(self, interaction: discord.Interaction, role: discord.Role) -> None:
-        if not await self._require_super_admin(interaction):
+        if not await self._require_guild_admin(interaction):
             return
         await self.bot.add_privileged_role(role.guild.id, role.id)
         await interaction.response.send_message(
             f"Granted `/ap` access to {role.mention} in this server.", ephemeral=True
         )
 
-    @ap.command(name="revoke", description="Revoke a role's /ap permission here (super-admin only).")
+    @ap.command(name="revoke", description="Revoke a role's /ap permission here (admins only).")
     @app_commands.describe(role="Role to remove from this server's privileged list")
     async def revoke(self, interaction: discord.Interaction, role: discord.Role) -> None:
-        if not await self._require_super_admin(interaction):
+        if not await self._require_guild_admin(interaction):
             return
         await self.bot.remove_privileged_role(role.guild.id, role.id)
         await interaction.response.send_message(
@@ -313,12 +359,9 @@ class APCog(commands.Cog):
             await interaction.response.send_message("Run this in a server.", ephemeral=True)
             return
         ids = sorted(self.bot.privileged_role_ids.get(interaction.guild_id, set()))
-        supers = sorted(self.bot.config.super_admin_ids)
-        lines = [f"<@&{rid}>" for rid in ids] or ["(none — super-admins only)"]
+        lines = [f"<@&{rid}>" for rid in ids] or ["(none — admins only)"]
         await interaction.response.send_message(
-            "**Privileged roles (this server):**\n" + "\n".join(lines)
-            + f"\n**Super-admins (global):** {', '.join(f'<@{s}>' for s in supers) or '(none)'}",
-            ephemeral=True,
+            "**Privileged roles (this server):**\n" + "\n".join(lines), ephemeral=True
         )
 
     # ================= Admin action commands =================

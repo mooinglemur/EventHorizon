@@ -26,8 +26,9 @@ class EventHorizonBot(commands.Bot):
         self.config = config
         self.secrets = SecretBox(config.fernet_key)
         self.store = BindingStore(config.db_path)
-        # Privileged roles are per-guild, runtime-managed and persisted; loaded in setup_hook.
-        self.privileged_role_ids: dict[int, set[int]] = {}
+        # Per-guild permission state, loaded from the DB in setup_hook.
+        self.guild_admin_ids: dict[int, set[int]] = {}       # users who administer the bot per guild
+        self.privileged_role_ids: dict[int, set[int]] = {}   # roles allowed to use /ap per guild
         self.lobby = LobbyClient(config.lobby_api_base, config.lobby_api_key)
         self.resolver = Resolver(self.lobby, self.secrets)
         self.supervisor = Supervisor(
@@ -40,22 +41,36 @@ class EventHorizonBot(commands.Bot):
 
     async def setup_hook(self) -> None:
         await self.store.connect()
-        await self._load_privileged_roles()
+        await self._load_permissions()
         from .cogs.ap import APCog
 
         await self.add_cog(APCog(self))
 
-        if self.config.guild_id:
-            guild = discord.Object(id=self.config.guild_id)
-            self.tree.copy_global_to(guild=guild)
-            await self.tree.sync(guild=guild)
-        else:
-            await self.tree.sync()
+        # Global sync: /ap is available in every guild the bot is invited to. (First publish can
+        # take up to ~1h to propagate; subsequent syncs are near-instant.)
+        await self.tree.sync()
 
         await self.supervisor.rehydrate()
 
     async def on_ready(self) -> None:
-        log.info("logged in as %s (id=%s)", self.user, getattr(self.user, "id", "?"))
+        log.info(
+            "logged in as %s (id=%s); active in %d guild(s): %s",
+            self.user,
+            getattr(self.user, "id", "?"),
+            len(self.guilds),
+            ", ".join(f"{g.name}({g.id})" for g in self.guilds) or "(none)",
+        )
+        # Guilds joined while the bot was offline (or before this feature) get their initial admin now.
+        for guild in self.guilds:
+            await self._bootstrap_guild_admin(guild)
+
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        log.info("joined guild %s (%s)", guild.name, guild.id)
+        await self._bootstrap_guild_admin(guild)
+
+    async def on_guild_remove(self, guild: discord.Guild) -> None:
+        # Left/kicked. Persisted per-guild settings & bindings are kept (harmless if re-invited).
+        log.info("removed from guild %s (%s)", guild.name, guild.id)
 
     async def close(self) -> None:
         await self.supervisor.shutdown()
@@ -66,23 +81,27 @@ class EventHorizonBot(commands.Bot):
 
     # -- permissions ------------------------------------------------------
 
-    async def _load_privileged_roles(self) -> None:
-        """Load persisted per-guild privileged roles; seed the configured guild from env once."""
+    async def _load_permissions(self) -> None:
+        """Load persisted per-guild admins and privileged roles from the DB."""
+        self.guild_admin_ids = await self.store.get_all_guild_admin_ids()
         self.privileged_role_ids = await self.store.get_all_privileged_role_ids()
-        gid = self.config.guild_id
-        if gid is not None and gid not in self.privileged_role_ids and self.config.privileged_role_ids:
-            seed = set(self.config.privileged_role_ids)
-            await self.store.set_privileged_role_ids(gid, seed)
-            self.privileged_role_ids[gid] = seed
-            log.info("seeded privileged roles for guild %s from env: %s", gid, sorted(seed))
 
     def is_super_admin(self, member: discord.abc.User) -> bool:
-        """True for the bootstrap super-admins (AP_SUPER_ADMIN_IDS). Global across all guilds."""
+        """True for the (optional) global super-admins (AP_SUPER_ADMIN_IDS)."""
         return member.id in self.config.super_admin_ids
 
-    def is_privileged(self, member: discord.abc.User, guild_id: int | None) -> bool:
-        """True if the user is a super-admin or holds a privileged role in this guild."""
+    def is_guild_admin(self, member: discord.abc.User, guild_id: int | None) -> bool:
+        """True for a super-admin or a per-guild bot admin. Admins manage roles and other admins."""
         if self.is_super_admin(member):
+            return True
+        if guild_id is None:
+            return False
+        admins = self.guild_admin_ids.get(guild_id)
+        return bool(admins and member.id in admins)
+
+    def is_privileged(self, member: discord.abc.User, guild_id: int | None) -> bool:
+        """True if the user is a guild admin (or super-admin) or holds a privileged role here."""
+        if self.is_guild_admin(member, guild_id):
             return True
         if guild_id is None:
             return False
@@ -103,6 +122,57 @@ class EventHorizonBot(commands.Bot):
             return
         roles.discard(role_id)
         await self.store.set_privileged_role_ids(guild_id, roles)
+
+    async def add_guild_admin(self, guild_id: int, user_id: int) -> None:
+        admins = self.guild_admin_ids.setdefault(guild_id, set())
+        admins.add(user_id)
+        await self.store.set_guild_admin_ids(guild_id, admins)
+
+    async def remove_guild_admin(self, guild_id: int, user_id: int) -> None:
+        admins = self.guild_admin_ids.get(guild_id)
+        if not admins:
+            return
+        admins.discard(user_id)
+        await self.store.set_guild_admin_ids(guild_id, admins)
+
+    async def _bootstrap_guild_admin(self, guild: discord.Guild) -> None:
+        """Ensure a guild has an initial admin: whoever added the bot, else the guild owner.
+
+        Only runs when the guild has no admins yet, so it's idempotent across reconnects and never
+        overrides an existing admin list.
+        """
+        if self.guild_admin_ids.get(guild.id):
+            return
+        inviter = await self._resolve_bot_inviter(guild)
+        if inviter is None:
+            log.warning(
+                "guild %s (%s): could not determine who added the bot and no owner is known; "
+                "set AP_SUPER_ADMIN_IDS or add an admin manually",
+                guild.name, guild.id,
+            )
+            return
+        await self.add_guild_admin(guild.id, inviter)
+        log.info("guild %s (%s): initial bot admin set to user %s", guild.name, guild.id, inviter)
+
+    async def _resolve_bot_inviter(self, guild: discord.Guild) -> int | None:
+        """The user who added the bot, via the audit log's bot_add entry; falls back to the owner.
+
+        Reading the audit log needs the View Audit Log permission; without it we use the owner.
+        """
+        me = self.user
+        if me is not None:
+            try:
+                async for entry in guild.audit_logs(
+                    limit=10, action=discord.AuditLogAction.bot_add
+                ):
+                    target = entry.target
+                    if target is not None and target.id == me.id and entry.user is not None:
+                        return entry.user.id
+            except discord.Forbidden:
+                log.info("guild %s: no View Audit Log permission; using owner as initial admin", guild.id)
+            except discord.HTTPException as exc:
+                log.warning("guild %s: audit log fetch failed (%s); using owner", guild.id, exc)
+        return guild.owner_id
 
     # -- helpers ----------------------------------------------------------
 

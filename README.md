@@ -38,22 +38,30 @@ A thread stays `pending` until it has both a slot name and (if the room needs on
 Binding: `/ap lobby`, `/ap room`, `/ap bind`, `/ap slot`, `/ap password`, `/ap status`, `/ap unbind`.
 Admin: `/ap players`, `/ap release`, `/ap send`, `/ap hint`, `/ap option`, `/ap collect`, `/ap say`.
 
-Access control: `/ap grant`, `/ap revoke`, `/ap roles` (super-admin only) manage which roles may
-use `/ap`.
+Access control (admins only): `/ap admin_add`, `/ap admin_remove`, `/ap admins` manage this
+server's bot admins; `/ap grant`, `/ap revoke`, `/ap roles` manage which roles may use `/ap`.
 
 ## Bootstrap & permissions
 
-Two environment variables get a fresh install running:
+Only `DISCORD_TOKEN` is required to run. Permissions form three tiers:
 
-- `DISCORD_TOKEN` — the bot's auth token.
-- `AP_SUPER_ADMIN_IDS` — comma-separated numeric Discord **user** ids who may always use `/ap`,
-  bypassing role checks. Set at least one so you can configure the bot before any roles exist.
+1. **Super-admins** — *optional*, global, from `AP_SUPER_ADMIN_IDS` (numeric user ids). They may use
+   `/ap` in every guild. Set these only if you want cross-guild operators; most installs don't.
+2. **Per-guild bot admins** — stored in the database, one list per server. When the bot is added to
+   a server, **whoever invited it becomes that server's initial admin automatically** (determined
+   from the audit log's bot-add entry, falling back to the server owner if the bot lacks the
+   *View Audit Log* permission). Admins manage the server's admins and roles: `/ap admin_add`,
+   `/ap admin_remove`, `/ap admins`.
+3. **Privileged roles** — per-guild; members may run operational `/ap` commands. Admins manage them
+   with `/ap grant @Role`, `/ap revoke @Role`, `/ap roles`.
 
-With those, a super-admin runs `/ap grant @Role` to let a role's members use `/ap`. Privileged
-roles are **per-guild** and stored in the database (the single data mount), so each server has its
-own list and you manage them at runtime instead of editing config. The super-admins are global
-(they apply in every guild). `AP_PRIVILEGED_ROLE_IDS` is an optional **first-run seed** for the
-`DISCORD_GUILD_ID` guild only, and is ignored once that guild's list has been initialized.
+So a fresh server needs no config: the inviter is the admin and grants roles from there. Removing
+the last admin is blocked when there are no super-admins, to avoid locking a server out.
+
+Commands are registered **globally**, so `/ap` works in every guild the bot is invited to — there
+is no guild id to configure. The set of active guilds is just wherever the bot has been added
+(tracked from the gateway, logged on startup / join / leave). Invite the bot with the *View Audit
+Log* permission so it can auto-detect who added it.
 
 ## Persistent state
 

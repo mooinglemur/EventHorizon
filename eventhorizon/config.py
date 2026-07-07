@@ -39,9 +39,7 @@ class ConfigError(RuntimeError):
 @dataclass(frozen=True)
 class Config:
     discord_token: str
-    guild_id: int | None
     super_admin_ids: frozenset[int]
-    privileged_role_ids: frozenset[int]
     forum_channel_ids: frozenset[int]
 
     lobby_api_base: str
@@ -75,14 +73,9 @@ class Config:
         # Prefer an explicit key; otherwise persist an auto-generated one under the data dir.
         fernet_key = os.environ.get("FERNET_KEY", "").strip() or _load_or_create_fernet_key(data_dir)
 
-        guild_raw = os.environ.get("DISCORD_GUILD_ID", "").strip()
-        guild_id = int(guild_raw) if guild_raw else None
-
         return cls(
             discord_token=token,
-            guild_id=guild_id,
             super_admin_ids=_csv_ints(os.environ.get("AP_SUPER_ADMIN_IDS")),
-            privileged_role_ids=_csv_ints(os.environ.get("AP_PRIVILEGED_ROLE_IDS")),
             forum_channel_ids=_csv_ints(os.environ.get("AP_FORUM_CHANNEL_IDS")),
             lobby_api_base=os.environ.get(
                 "LOBBY_API_BASE", "https://ap-lobby.ionium.us"
