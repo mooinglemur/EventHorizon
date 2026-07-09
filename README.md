@@ -43,6 +43,45 @@ Two more per-thread settings complete a binding:
 
 A thread stays `pending` until it has both a slot name and (if the room needs one) a password.
 
+## Discord application setup (intents & permissions)
+
+**OAuth2 scopes** (invite the bot with both): `bot` and `applications.commands` (the latter lets the
+app register slash commands — global and guild).
+
+**Privileged gateway intents** (Developer Portal → your app → Bot → *Privileged Gateway Intents*):
+
+- **Message Content** — enable this. The bot uses it to read message bodies for auto-detecting an
+  `archipelago.gg/room/…` link in a thread's posts. If you never use auto-detect, you can leave it
+  off (`/ap room` / `/ap bind` don't need it). It does **not** need history — just current posts.
+- **Server Members** and **Presence** — **not** needed. (`interaction.user` already carries the
+  member's roles, and the guild owner id comes with the guild object.)
+
+**Bot permissions** (grant to the bot's role in the forum channels it manages):
+
+| Permission | Why |
+|---|---|
+| View Channel | See the forum channel and its threads |
+| Send Messages in Threads | Post the feed relay and non-ephemeral replies into threads |
+| Send Messages | Replies in non-thread channels (most `/ap` replies are ephemeral; included for safety) |
+| Read Message History | Auto-detect: scan a thread's earliest posts for a room URL (optional — only with auto-detect) |
+| Manage Threads | Edit a thread's name/state (e.g. set the thread title) |
+| Manage Channels | Edit the forum **channel's** topic/post-guidelines (broad permission — omit if you only edit thread titles) |
+| Manage Messages | Delete users' command messages (optional — wired for, but may go unused) |
+| View Audit Log | Read the `bot_add` entry to make **whoever invited the bot** that server's initial admin (falls back to the server owner if absent) |
+
+No permission is needed to pop up **modals** (`/ap password`, `/ap slot`) — that's part of the
+interaction flow.
+
+Convenience invite URL (the `permissions` integer is exactly the table above; regenerate via the
+Developer Portal → OAuth2 → URL Generator if you change the set):
+
+```
+https://discord.com/oauth2/authorize?client_id=<YOUR_APP_ID>&scope=bot+applications.commands&permissions=292057853072
+```
+
+*Phase 2 (deferred) will additionally need **Create Public Threads** (auto-create forum posts) and
+**Mention Everyone** (to ping a non-mentionable role).*
+
 ## Commands
 
 Binding: `/ap lobby`, `/ap room`, `/ap bind`, `/ap slot`, `/ap password`, `/ap feed`, `/ap status`, `/ap close`, `/ap open`, `/ap unbind`.
