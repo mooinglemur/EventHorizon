@@ -9,6 +9,7 @@ send ``Connect`` and ``Say`` (the transport for ``!admin`` commands).
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 # Archipelago network protocol version we advertise in Connect. Servers are tolerant of the
@@ -73,3 +74,24 @@ def render_printjson(packet: dict[str, Any]) -> str:
         return "".join(str(seg.get("text", "")) for seg in data if isinstance(seg, dict))
     text = packet.get("text")
     return str(text) if text is not None else ""
+
+
+@dataclass
+class FeedEvent:
+    """A relayable PrintJSON line, with the metadata needed to filter it."""
+
+    type: str  # PrintJSON 'type' (ItemSend, Chat, Hint, Join, Release, …); "" if absent
+    text: str  # rendered human-readable text
+    item_flags: int | None  # for item events: the item's flags (progression/useful/trap bits)
+
+
+def parse_feed_event(packet: dict[str, Any]) -> FeedEvent | None:
+    """Parse a PrintJSON packet into a FeedEvent, or None if there's nothing to relay."""
+    if packet.get("cmd") != "PrintJSON":
+        return None
+    text = render_printjson(packet)
+    if not text:
+        return None
+    item = packet.get("item")
+    item_flags = item.get("flags") if isinstance(item, dict) else None
+    return FeedEvent(type=packet.get("type") or "", text=text, item_flags=item_flags)

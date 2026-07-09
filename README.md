@@ -8,9 +8,16 @@ once — each lives in its own forum thread, and all state is tracked per-thread
 
 There is no Archipelago admin REST API. EventHorizon connects to a room's MultiServer over
 WebSocket as a `TextOnly` spectator, authenticates with `!admin login <server_password>`, and then
-proxies admin actions (`/release`, `/send`, `/hint`, `/option`, …) as `!admin /...` commands,
-relaying the room's output back into the thread. This works for both archipelago.gg-hosted and
-self-hosted rooms.
+proxies admin actions (`/release`, `/send`, `/hint`, `/option`, …) as `!admin /...` commands. It can
+optionally relay the room's activity feed into the thread — off by default. `/ap feed` filters what's
+shown, either via a quick `preset` (`all`, `no-filler`, `progression`, `no-commands`, `no-chat`,
+`chat-only`) or composable per-category toggles (`items`, `hints`, `chat`, `joins`, `progress`,
+`commands`) plus an `item_level` (`all`/`no_filler`/`progression`). This works for both
+archipelago.gg-hosted and self-hosted rooms.
+
+Connections are **lazy**: the bot connects to a room on demand (when a command needs it or you
+configure the thread), stays connected while the feed flows, and goes dormant when the server drops
+it — reconnecting on the next command. On restart it connects to nothing until a command arrives.
 
 Each thread is bound to a room through one of three sources (highest priority first):
 
@@ -28,14 +35,20 @@ Two more per-thread settings complete a binding:
   Archipelago has no anonymous spectator, so the bot must join on a real slot that exists in the
   room (multiple clients may share a slot, so it rides alongside the real player). The prompt is a
   modal pre-filled with a suggested slot for lobby-bound rooms, which you confirm or edit.
-- **`/ap password`** — the server/admin password, entered in a **private modal** (a popup only the
-  submitter sees) so the secret never appears in the channel. Stored encrypted (Fernet).
+- **`/ap password`** — the room's passwords, entered in a **private modal** (a popup only the
+  submitter sees) so secrets never appear in the channel. Archipelago has two independent settings
+  (host.yaml `server_options`): the **admin password** (`server_password`, for `!admin login`) and
+  the **connect password** (`password`, only if the room requires one to join). The modal takes
+  both; a blank field leaves that one unchanged. Stored encrypted (Fernet).
 
 A thread stays `pending` until it has both a slot name and (if the room needs one) a password.
 
 ## Commands
 
-Binding: `/ap lobby`, `/ap room`, `/ap bind`, `/ap slot`, `/ap password`, `/ap status`, `/ap unbind`.
+Binding: `/ap lobby`, `/ap room`, `/ap bind`, `/ap slot`, `/ap password`, `/ap feed`, `/ap status`, `/ap close`, `/ap open`, `/ap unbind`.
+
+`/ap close` deactivates a room (disconnect + stop reconnecting) while keeping its binding and config;
+`/ap open` reverses it. `/ap unbind` deletes the binding entirely.
 Admin: `/ap players`, `/ap release`, `/ap send`, `/ap hint`, `/ap option`, `/ap collect`, `/ap say`.
 
 Access control (admins only): `/ap admin_add`, `/ap admin_remove`, `/ap admins` manage this
@@ -65,33 +78,54 @@ Log* permission so it can auto-detect who added it.
 
 ## Persistent state
 
-All state lives under a single data directory (`EVENTHORIZON_DATA_DIR`, default `./data`, gitignored):
+- **Durable state** (thread bindings, per-guild roles/admins) lives in EventHorizon's **own
+  PostgreSQL** database (`DATABASE_URL`). It is dedicated to the bot — there is no connection to the
+  lobby's database; the bot talks to the lobby only via the lobby API. The bundled compose runs a
+  Postgres sidecar with data under `./pgdata`.
+- **Encryption key** (`fernet.key`, for stored room passwords) lives in `EVENTHORIZON_DATA_DIR`
+  (default `./data`), generated on first run (mode `0600`). Set `FERNET_KEY` in the environment to
+  hold it outside that directory instead.
 
-- `eventhorizon.sqlite3` — the per-thread bindings.
-- `fernet.key` — the encryption key for stored passwords, generated on first run (mode `0600`).
-
-There's no config file to edit for state, and nothing to regenerate between restarts — back up the
-data directory to preserve bindings and the key. Set `FERNET_KEY` in the environment only if you
-want the key held outside the data volume.
+Back up both `./pgdata` and `./data` (or the DB + the key). Schema is created automatically on
+startup; additive migrations live in `BindingStore._migrate`.
 
 ## Setup (local)
+
+Requires a reachable PostgreSQL. Point `DATABASE_URL` at it (e.g. a local Postgres or the compose
+`db` service), then:
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -e .
-cp .env.example .env   # fill in DISCORD_TOKEN (+ roles, lobby key, …)
-python -m eventhorizon # creates ./data with the sqlite DB and fernet.key on first run
+cp .env.example .env   # set DISCORD_TOKEN and DATABASE_URL
+python -m eventhorizon # creates tables on first connect; writes fernet.key under ./data
 ```
 
 ## Setup (Docker)
 
-Persistent state is a single mount at `/data`.
+The compose file runs the bot plus its dedicated Postgres sidecar.
 
 ```bash
 cp docker-compose.yaml.example docker-compose.yaml
-cp .env.example .env    # compose reads this for ${...} substitution
+cp .env.example .env    # set DISCORD_TOKEN and POSTGRES_PASSWORD
 docker compose up -d --build
 ```
+
+## Tests
+
+```bash
+pip install -e ".[dev]"
+pytest                 # unit tests run; Postgres integration tests skip without DATABASE_URL
+DATABASE_URL=postgresql://eventhorizon:pw@localhost:5432/eventhorizon_test pytest  # full suite
+```
+
+Unit tests (crypto, protocol/feed parsing, filters, resolver, config) need nothing external.
+Integration tests exercise the real Postgres `BindingStore` and the connection supervisor (against a
+fake Archipelago server) and require a **dedicated test database** — the fixtures `TRUNCATE` tables.
+`scripts/verify_pg.py` is a standalone (no-pytest) smoke test for the same DB paths.
+
+CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs `ruff` + the full `pytest` suite on
+every push and PR, with a Postgres service container providing `DATABASE_URL`.
 
 ## Status
 

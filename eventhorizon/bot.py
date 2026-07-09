@@ -25,7 +25,7 @@ class EventHorizonBot(commands.Bot):
 
         self.config = config
         self.secrets = SecretBox(config.fernet_key)
-        self.store = BindingStore(config.db_path)
+        self.store = BindingStore(config.database_url)
         # Per-guild permission state, loaded from the DB in setup_hook.
         self.guild_admin_ids: dict[int, set[int]] = {}       # users who administer the bot per guild
         self.privileged_role_ids: dict[int, set[int]] = {}   # roles allowed to use /ap per guild

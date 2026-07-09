@@ -2,20 +2,25 @@
 # Compose reads that .env for the ${...} substitutions below.
 #
 #   cp docker-compose.yaml.example docker-compose.yaml
-#   cp .env.example .env      # then edit .env
+#   cp .env.example .env      # then edit .env (set DISCORD_TOKEN + POSTGRES_PASSWORD)
 #   docker compose up -d --build
 #
-# All persistent state (sqlite DB + the auto-generated encryption key) is kept in the single
-# ./data mount, which is gitignored. Back up that directory to preserve bindings and the key.
+# EventHorizon runs its OWN dedicated Postgres (the `db` service below) — no link to the lobby's
+# database; they interact only via the lobby API. Durable state (bindings, per-guild settings) lives
+# in ./pgdata; the encryption key lives in ./data. Back up both. Both dirs are gitignored.
 
 services:
   eventhorizon:
     build: .
     image: eventhorizon:latest
     restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
     environment:
       # --- required ---
       DISCORD_TOKEN: "${DISCORD_TOKEN:?set DISCORD_TOKEN in .env}"
+      DATABASE_URL: "postgresql://eventhorizon:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/eventhorizon"
       # --- optional / deployment config ---
       # Optional global super-admins. Not required: the inviter becomes each server's initial admin.
       AP_SUPER_ADMIN_IDS: "${AP_SUPER_ADMIN_IDS:-}"
@@ -27,7 +32,21 @@ services:
       # FERNET_KEY is optional: leave it unset to have a key generated and persisted under /data.
       # Set it here only if you want the key held outside the data volume.
       FERNET_KEY: "${FERNET_KEY:-}"
-      # Data dir inside the container; matches the volume mount below. Usually leave as-is.
       EVENTHORIZON_DATA_DIR: /data
     volumes:
-      - ./data:/data
+      - ./data:/data   # holds fernet.key (unless FERNET_KEY is set above)
+
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: eventhorizon
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+      POSTGRES_DB: eventhorizon
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U eventhorizon -d eventhorizon"]
+      interval: 5s
+      timeout: 3s
+      retries: 12

@@ -23,13 +23,14 @@ import websockets
 from websockets.exceptions import ConnectionClosed
 
 from . import protocol
+from .protocol import FeedEvent
 
 log = logging.getLogger(__name__)
 
 # How long to collect PrintJSON output after issuing an admin command before returning it.
 _ADMIN_RESULT_WINDOW = 1.5
 
-FeedCallback = Callable[[str], Awaitable[None]]
+FeedCallback = Callable[[FeedEvent], Awaitable[None]]
 
 
 class RoomConnectError(RuntimeError):
@@ -46,14 +47,16 @@ class RoomClient:
         *,
         host: str,
         port: int,
-        password: str | None,
+        connect_password: str | None,
+        admin_password: str | None,
         slot_name: str,
         uuid: str,
         on_feed: FeedCallback | None = None,
     ) -> None:
         self.host = host
         self.port = port
-        self._password = password
+        self._connect_password = connect_password  # host.yaml password — Connect packet
+        self._admin_password = admin_password  # host.yaml server_password — !admin login
         self._slot_name = slot_name
         self._uuid = uuid
         self._on_feed = on_feed
@@ -94,7 +97,7 @@ class RoomClient:
         await self._expect_cmd("RoomInfo")
         await self._send(
             protocol.connect_packet(
-                name=self._slot_name, password=self._password, uuid=self._uuid
+                name=self._slot_name, password=self._connect_password, uuid=self._uuid
             )
         )
         packet = await self._read_until({"Connected", "ConnectionRefused"})
@@ -103,11 +106,11 @@ class RoomClient:
             raise RoomConnectError(f"connection refused: {', '.join(errors) or 'unknown'}")
 
     async def _admin_login(self) -> None:
-        if not self._password:
-            raise AdminAuthError("no server password configured for this room")
+        if not self._admin_password:
+            raise AdminAuthError("no admin password configured for this room")
         # Capture the server's reply to the login attempt.
         self._capture = []
-        await self._say(protocol.admin_login_text(self._password))
+        await self._say(protocol.admin_login_text(self._admin_password))
         text = await self._drain_capture(_ADMIN_RESULT_WINDOW)
         if "incorrect" in text.lower():
             raise AdminAuthError("admin login rejected: password incorrect")
@@ -129,13 +132,16 @@ class RoomClient:
     async def _dispatch(self, packet: dict[str, Any]) -> None:
         if packet.get("cmd") != "PrintJSON":
             return
-        text = protocol.render_printjson(packet)
-        if not text:
-            return
         if self._capture is not None:
-            self._capture.append(text)
-        elif self._on_feed is not None:
-            await self._on_feed(text)
+            # Capturing an admin command's reply — keep it plain text, don't relay.
+            text = protocol.render_printjson(packet)
+            if text:
+                self._capture.append(text)
+            return
+        if self._on_feed is not None:
+            event = protocol.parse_feed_event(packet)
+            if event is not None:
+                await self._on_feed(event)
 
     # -- admin commands ---------------------------------------------------
 

@@ -24,7 +24,8 @@ log = logging.getLogger(__name__)
 class Resolved:
     host: str
     port: int
-    password: str | None
+    connect_password: str | None  # host.yaml password — to join the room
+    admin_password: str | None  # host.yaml server_password — for !admin login
 
 
 class NotYetLive(RuntimeError):
@@ -55,22 +56,21 @@ class Resolver:
         await self._http.aclose()
 
     async def resolve(self, binding: Binding) -> Resolved:
-        password = self._secrets.decrypt(binding.server_password_enc)
+        admin_password = self._secrets.decrypt(binding.server_password_enc)
+        connect_password = self._secrets.decrypt(binding.connect_password_enc)
 
         if binding.source is Source.MANUAL:
             if not binding.host or not binding.port:
                 raise ResolveError("manual binding missing host/port")
-            return Resolved(binding.host, binding.port, password)
-
-        if binding.source is Source.LOBBY:
+            host, port = binding.host, binding.port
+        elif binding.source is Source.LOBBY:
             host, port = await self._resolve_lobby(binding)
-            return Resolved(host, port, password)
-
-        if binding.source is Source.URL:
+        elif binding.source is Source.URL:
             host, port = await self._resolve_url(binding)
-            return Resolved(host, port, password)
+        else:
+            raise ResolveError(f"unknown binding source {binding.source!r}")
 
-        raise ResolveError(f"unknown binding source {binding.source!r}")
+        return Resolved(host, port, connect_password, admin_password)
 
     async def _resolve_lobby(self, binding: Binding) -> tuple[str, int]:
         if not binding.lobby_room_id:

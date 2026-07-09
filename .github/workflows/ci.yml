@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: eventhorizon
+          POSTGRES_PASSWORD: eventhorizon
+          POSTGRES_DB: eventhorizon_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U eventhorizon -d eventhorizon_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      # Integration tests connect here; unit tests ignore it.
+      DATABASE_URL: postgresql://eventhorizon:eventhorizon@localhost:5432/eventhorizon_test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Test (unit + integration)
+        run: pytest -v

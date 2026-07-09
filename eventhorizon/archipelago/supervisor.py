@@ -1,15 +1,17 @@
-"""Owns one RoomClient per bound thread and keeps it connected.
+"""Owns one RoomClient per bound thread, with LAZY reconnect.
 
-Per-thread state machine (persisted status in parentheses):
+Per-thread lifecycle (persisted status in parentheses):
 
-    resolve ──NotYetLive──▶ wait & retry            (PENDING)
-       │
-       ▼ Resolved
-    connect+login ──ok──▶ run_forever ──drop──▶ backoff & reconnect   (LIVE / DISCONNECTED)
-       │
-       └─ AdminAuthError ─▶ stop (needs a password fix)               (PENDING)
+    bring-up ─NotYetLive─▶ poll every _PENDING_POLL   (PENDING)   ← signup phase / no port yet
+       │                    (read-only: scrape/API, never revives a room)
+       ▼ Resolved + connect + login
+    LIVE ─── run_forever (relay feed) ─── server drops us ─▶ DORMANT   (DISCONNECTED)
+                                                               │
+    on-demand: a command (run_admin) re-resolves (re-scrapes the port) and reconnects ◀┘
 
-Reconnects re-resolve first, so a rotated async port is picked up automatically.
+Once a room has been live and the server disconnects us, we do NOT auto-reconnect — we stay dormant
+and only reconnect when a command needs the room. Every bring-up re-resolves first, so an async
+room that went idle and re-hosted on a new port is picked up automatically.
 """
 
 from __future__ import annotations
@@ -19,16 +21,15 @@ import logging
 import uuid
 from collections.abc import Awaitable, Callable
 
-from ..db import Binding, BindingStore, Status
+from ..db import BindingStore, Status
+from . import feed
 from .client import AdminAuthError, RoomClient, RoomConnectError
-from .resolver import NotYetLive, ResolveError, Resolved, Resolver
+from .protocol import FeedEvent
+from .resolver import NotYetLive, ResolveError, Resolver
 
 log = logging.getLogger(__name__)
 
-# Backoff bounds (seconds).
-_RECONNECT_MIN = 5
-_RECONNECT_MAX = 300
-_PENDING_POLL = 60  # how often to re-check a room that isn't live yet
+_PENDING_POLL = 60  # how often to re-check a room that isn't live yet (signup phase)
 
 # Stable UUID namespace so a thread reuses the same client identity across reconnects.
 _UUID_NS = uuid.UUID("6f1d8a2e-0000-4000-8000-000000000001")
@@ -37,9 +38,16 @@ FeedSink = Callable[[int, str], Awaitable[None]]
 
 
 class _ThreadConn:
-    def __init__(self, task: asyncio.Task) -> None:
-        self.task = task
+    def __init__(self) -> None:
         self.client: RoomClient | None = None
+        self.run_task: asyncio.Task | None = None  # background run_forever (feed relay)
+        self.bringup_task: asyncio.Task | None = None  # start()/poll-until-live
+        self.lock = asyncio.Lock()  # serialize bring-up attempts for this thread
+        self.feed_mode: str = feed.DEFAULT_MODE  # what room activity to relay
+
+    @property
+    def live(self) -> bool:
+        return bool(self.client and self.client.logged_in)
 
 
 class Supervisor:
@@ -58,39 +66,68 @@ class Supervisor:
     # -- public API used by cogs -----------------------------------------
 
     async def rehydrate(self) -> None:
-        """Start managing every persisted binding (called once on startup)."""
-        for binding in await self._store.all():
-            self.start(binding.thread_id)
-        log.info("rehydrated %d thread binding(s)", len(self._conns))
+        """Fully lazy startup: do NOT connect to any room.
+
+        The binding list is append-only, so eagerly connecting every thread across every guild on
+        boot would be a reconnect storm (and would revive idle async rooms). Rooms connect on demand
+        when a command needs them (run_admin). We only mark everything not-connected so status is
+        honest until then.
+        """
+        bindings = await self._store.all()
+        await self._store.reset_live_status()
+        log.info("rehydrated %d binding(s); connecting lazily on demand", len(bindings))
 
     def start(self, thread_id: int) -> None:
-        """(Re)start the supervisor loop for a thread. Safe to call repeatedly."""
-        existing = self._conns.get(thread_id)
-        if existing and not existing.task.done():
+        """Bring a thread up to LIVE, polling while it's not live yet. Safe to call repeatedly.
+
+        Used after (re)binding or setting slot/password. Does not force a reconnect if already live
+        or if a bring-up is already in flight.
+        """
+        conn = self._conns.get(thread_id)
+        if conn and (conn.live or (conn.bringup_task and not conn.bringup_task.done())):
             return
-        task = asyncio.create_task(self._supervise(thread_id), name=f"ap-thread-{thread_id}")
-        self._conns[thread_id] = _ThreadConn(task)
+        conn = self._ensure_conn(thread_id)
+        conn.bringup_task = asyncio.create_task(
+            self._start_until_live(thread_id), name=f"ap-bringup-{thread_id}"
+        )
 
     async def stop(self, thread_id: int) -> None:
         conn = self._conns.pop(thread_id, None)
         if conn is None:
             return
-        conn.task.cancel()
-        try:
-            await conn.task
-        except asyncio.CancelledError:
-            pass
+        for task in (conn.bringup_task, conn.run_task):
+            if task is not None:
+                task.cancel()
+        for task in (conn.bringup_task, conn.run_task):
+            if task is not None:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         if conn.client is not None:
             await conn.client.close()
 
     def is_live(self, thread_id: int) -> bool:
         conn = self._conns.get(thread_id)
-        return bool(conn and conn.client and conn.client.logged_in)
+        return bool(conn and conn.live)
+
+    def set_feed_mode(self, thread_id: int, mode: str) -> None:
+        """Set the live feed filter for a thread (takes effect immediately if connected)."""
+        conn = self._conns.get(thread_id)
+        if conn is not None:
+            conn.feed_mode = mode
 
     async def run_admin(self, thread_id: int, command: str) -> str:
-        """Run an admin command on a thread's live room. Raises if not currently live."""
+        """Run an admin command, connecting on demand if the room is dormant.
+
+        A dormant thread is reconnected here (which re-resolves and re-scrapes the port first). If
+        the room can't be reached, raises NotLiveError.
+        """
         conn = self._conns.get(thread_id)
-        if not conn or not conn.client or not conn.client.logged_in:
+        if not (conn and conn.live):
+            await self._try_bring_up(thread_id)  # lazy reconnect; re-resolves the port
+            conn = self._conns.get(thread_id)
+        if not (conn and conn.live):
             raise NotLiveError(thread_id)
         return await conn.client.admin(command)
 
@@ -98,69 +135,109 @@ class Supervisor:
         for thread_id in list(self._conns):
             await self.stop(thread_id)
 
-    # -- the per-thread loop ---------------------------------------------
+    # -- internals --------------------------------------------------------
 
-    async def _supervise(self, thread_id: int) -> None:
-        backoff = _RECONNECT_MIN
-        while True:
+    async def _maybe_relay(self, thread_id: int, event: FeedEvent) -> None:
+        """Relay a feed event into the thread if the thread's feed filter passes it."""
+        conn = self._conns.get(thread_id)
+        if conn is not None and feed.event_passes(conn.feed_mode, event):
+            await self._feed_sink(thread_id, event.text)
+
+    def _ensure_conn(self, thread_id: int) -> _ThreadConn:
+        conn = self._conns.get(thread_id)
+        if conn is None:
+            conn = _ThreadConn()
+            self._conns[thread_id] = conn
+        return conn
+
+    async def _start_until_live(self, thread_id: int) -> None:
+        """Try to bring a thread up, polling only while it is not-yet-live (PENDING).
+
+        Once a room has been reachable and later drops, we do NOT loop here — reconnect is lazy
+        (on demand via run_admin).
+        """
+        while thread_id in self._conns:
+            if await self._try_bring_up(thread_id):
+                return  # live; feed relay running in the background
             binding = await self._store.get(thread_id)
-            if binding is None:
-                return  # unbound while we were away
+            if binding is None or binding.closed:
+                return
+            if binding.status == Status.PENDING:
+                await asyncio.sleep(_PENDING_POLL)  # signup phase / no port yet — keep watching
+                continue
+            return  # DISCONNECTED / auth issue → dormant, reconnect on demand
 
-            # A valid slot name is mandatory — Archipelago refuses slotless connections.
+    async def _try_bring_up(self, thread_id: int) -> bool:
+        """Resolve (re-scraping the port), connect, and log in; start the relay on success.
+
+        Returns True if the thread is now live. Serialized per-thread so concurrent commands don't
+        open duplicate connections.
+        """
+        conn = self._ensure_conn(thread_id)
+        async with conn.lock:
+            if conn.live:
+                return True
+
+            binding = await self._store.get(thread_id)
+            if binding is None or binding.closed:
+                return False  # closed rooms never connect (until /ap open)
+            conn.feed_mode = binding.feed_mode
             if not binding.slot_name:
                 log.info("thread %s waiting for spectator slot name (/ap slot)", thread_id)
                 await self._store.set_status(thread_id, Status.PENDING)
-                await asyncio.sleep(_PENDING_POLL)
-                continue
+                return False
 
             try:
-                resolved = await self._resolver.resolve(binding)
+                resolved = await self._resolver.resolve(binding)  # re-scrapes / re-queries the port
             except NotYetLive:
                 await self._store.set_status(thread_id, Status.PENDING)
-                await asyncio.sleep(_PENDING_POLL)
-                continue
+                return False
             except ResolveError as exc:
                 log.warning("thread %s resolve error: %s", thread_id, exc)
                 await self._store.set_status(thread_id, Status.PENDING)
-                await asyncio.sleep(_PENDING_POLL)
-                continue
+                return False
 
+            client = RoomClient(
+                host=resolved.host,
+                port=resolved.port,
+                connect_password=resolved.connect_password,
+                admin_password=resolved.admin_password,
+                slot_name=binding.slot_name,
+                uuid=str(uuid.uuid5(_UUID_NS, str(thread_id))),
+                on_feed=lambda event: self._maybe_relay(thread_id, event),
+            )
             try:
-                await self._connect_and_run(thread_id, binding, resolved)
-                backoff = _RECONNECT_MIN  # clean drop → reset backoff, reconnect promptly
+                await client.connect_and_login()
             except AdminAuthError as exc:
-                # A password problem won't fix itself; stop until the user re-binds/re-passwords.
                 log.warning("thread %s admin auth failed: %s", thread_id, exc)
+                await client.close()
                 await self._store.set_status(thread_id, Status.PENDING)
-                return
+                return False
             except RoomConnectError as exc:
-                log.info("thread %s connect failed: %s (retry in %ss)", thread_id, exc, backoff)
+                log.info("thread %s connect failed: %s (dormant; retry on demand)", thread_id, exc)
+                await client.close()
                 await self._store.set_status(thread_id, Status.DISCONNECTED)
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, _RECONNECT_MAX)
+                return False
 
-    async def _connect_and_run(
-        self, thread_id: int, binding: Binding, resolved: Resolved
-    ) -> None:
-        client = RoomClient(
-            host=resolved.host,
-            port=resolved.port,
-            password=resolved.password,
-            slot_name=binding.slot_name,
-            uuid=str(uuid.uuid5(_UUID_NS, str(thread_id))),
-            on_feed=lambda text: self._feed_sink(thread_id, text),
-        )
-        conn = self._conns[thread_id]
-        conn.client = client
-        try:
-            await client.connect_and_login()
+            conn.client = client
             await self._store.set_host_port(thread_id, resolved.host, resolved.port)
             await self._store.set_status(thread_id, Status.LIVE)
             log.info("thread %s live on %s:%s", thread_id, resolved.host, resolved.port)
+            conn.run_task = asyncio.create_task(
+                self._relay_until_drop(thread_id, client), name=f"ap-run-{thread_id}"
+            )
+            return True
+
+    async def _relay_until_drop(self, thread_id: int, client: RoomClient) -> None:
+        """Relay the room feed until the connection drops, then go dormant (lazy reconnect)."""
+        try:
             await client.run_forever()
         finally:
-            conn.client = None
+            conn = self._conns.get(thread_id)
+            if conn is not None and conn.client is client:
+                conn.client = None
+                await self._store.set_status(thread_id, Status.DISCONNECTED)
+                log.info("thread %s disconnected → dormant (reconnect on demand)", thread_id)
             await client.close()
 
 

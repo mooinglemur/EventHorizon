@@ -4,6 +4,7 @@ Secrets/deployment config (Discord token, lobby API key, privileged roles) come 
 environment. Persistent *state* — the sqlite database and the encryption key — lives under a single
 data directory (``EVENTHORIZON_DATA_DIR``, default ``./data``) so a container needs only one mount.
 The Fernet key is generated and persisted there on first run, so there's no key to manage by hand.
+Durable bot state (bindings, per-guild settings) lives in PostgreSQL (``DATABASE_URL``).
 """
 
 from __future__ import annotations
@@ -18,7 +19,6 @@ from dotenv import load_dotenv
 
 _DEFAULT_DATA_DIR = "data"
 _FERNET_KEY_FILE = "fernet.key"
-_DB_FILE = "eventhorizon.sqlite3"
 
 
 def _csv_ints(raw: str | None) -> frozenset[int]:
@@ -48,7 +48,7 @@ class Config:
     fernet_key: str
 
     data_dir: str
-    db_path: str
+    database_url: str
     bot_slot_name: str
 
     @classmethod
@@ -60,15 +60,17 @@ class Config:
         if not token:
             raise ConfigError("DISCORD_TOKEN is required")
 
+        database_url = os.environ.get("DATABASE_URL", "").strip()
+        if not database_url:
+            raise ConfigError(
+                "DATABASE_URL is required, e.g. "
+                "postgresql://eventhorizon:<password>@db:5432/eventhorizon"
+            )
+
         data_dir = Path(
             os.environ.get("EVENTHORIZON_DATA_DIR", _DEFAULT_DATA_DIR).strip() or _DEFAULT_DATA_DIR
         )
         data_dir.mkdir(parents=True, exist_ok=True)
-
-        # DB defaults into the data dir; an explicit override may point elsewhere.
-        db_override = os.environ.get("EVENTHORIZON_DB_PATH", "").strip()
-        db_path = Path(db_override) if db_override else data_dir / _DB_FILE
-        db_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Prefer an explicit key; otherwise persist an auto-generated one under the data dir.
         fernet_key = os.environ.get("FERNET_KEY", "").strip() or _load_or_create_fernet_key(data_dir)
@@ -83,7 +85,7 @@ class Config:
             lobby_api_key=(os.environ.get("LOBBY_API_KEY") or "").strip() or None,
             fernet_key=fernet_key,
             data_dir=str(data_dir),
-            db_path=str(db_path),
+            database_url=database_url,
             bot_slot_name=os.environ.get("AP_BOT_SLOT_NAME", "EventHorizon").strip()
             or "EventHorizon",
         )

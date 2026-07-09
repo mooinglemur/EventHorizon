@@ -1,12 +1,16 @@
-"""SQLite-backed store for per-thread room bindings (async, via aiosqlite)."""
+"""PostgreSQL-backed store for per-thread room bindings (async, via asyncpg)."""
 
 from __future__ import annotations
 
+import asyncio
 import enum
 import json
+import logging
 from dataclasses import dataclass, replace
 
-import aiosqlite
+import asyncpg
+
+log = logging.getLogger(__name__)
 
 # Per-guild id-set settings, stored as JSON under "<prefix><guild_id>":
 #   privileged_role_ids:<guild_id>  -> role ids allowed to use /ap   (runtime, via /ap grant)
@@ -41,11 +45,16 @@ class Binding:
     slot_name: str | None = None
     host: str | None = None
     port: int | None = None
+    # server_password_enc = the ADMIN password (host.yaml server_options.server_password, used for
+    # !admin login). connect_password_enc = the JOIN password (host.yaml server_options.password).
     server_password_enc: str | None = None
+    connect_password_enc: str | None = None
+    feed_mode: str = "off"  # what room activity to relay into the thread ("off" by default)
+    closed: bool = False  # admin-closed: keep the binding but stop connecting until reopened
     status: Status = Status.PENDING
 
     @classmethod
-    def from_row(cls, row: aiosqlite.Row) -> "Binding":
+    def from_row(cls, row: asyncpg.Record) -> "Binding":
         return cls(
             thread_id=row["thread_id"],
             guild_id=row["guild_id"],
@@ -56,24 +65,30 @@ class Binding:
             host=row["host"],
             port=row["port"],
             server_password_enc=row["server_password_enc"],
+            connect_password_enc=row["connect_password_enc"],
+            feed_mode=row["feed_mode"],
+            closed=row["closed"],
             status=Status(row["status"]),
         )
 
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS thread_bindings (
-    thread_id           INTEGER PRIMARY KEY,
-    guild_id            INTEGER NOT NULL,
-    source              TEXT    NOT NULL,
-    lobby_room_id       TEXT,
-    room_url            TEXT,
-    slot_name           TEXT,
-    host                TEXT,
-    port                INTEGER,
-    server_password_enc TEXT,
-    status              TEXT    NOT NULL DEFAULT 'pending',
-    created_at          TEXT    NOT NULL DEFAULT (datetime('now')),
-    updated_at          TEXT    NOT NULL DEFAULT (datetime('now'))
+    thread_id            BIGINT PRIMARY KEY,
+    guild_id             BIGINT NOT NULL,
+    source               TEXT NOT NULL,
+    lobby_room_id        TEXT,
+    room_url             TEXT,
+    slot_name            TEXT,
+    host                 TEXT,
+    port                 INTEGER,
+    server_password_enc  TEXT,
+    connect_password_enc TEXT,
+    feed_mode            TEXT NOT NULL DEFAULT 'off',
+    closed               BOOLEAN NOT NULL DEFAULT FALSE,
+    status               TEXT NOT NULL DEFAULT 'pending',
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -84,132 +99,177 @@ CREATE TABLE IF NOT EXISTS settings (
 
 
 class BindingStore:
-    """Async CRUD over the thread_bindings table."""
+    """Async CRUD over the thread_bindings table, on a PostgreSQL connection pool."""
 
-    def __init__(self, path: str) -> None:
-        self._path = path
-        self._db: aiosqlite.Connection | None = None
+    def __init__(self, dsn: str) -> None:
+        self._dsn = dsn
+        self._pool: asyncpg.Pool | None = None
 
-    async def connect(self) -> None:
-        self._db = await aiosqlite.connect(self._path)
-        self._db.row_factory = aiosqlite.Row
-        await self._db.executescript(_SCHEMA)
-        await self._db.commit()
+    async def connect(self, *, retries: int = 15, delay: float = 2.0) -> None:
+        """Open the pool (waiting for a starting-up sidecar), create tables, run migrations."""
+        last_exc: Exception | None = None
+        for attempt in range(1, retries + 1):
+            try:
+                self._pool = await asyncpg.create_pool(self._dsn, min_size=1, max_size=10)
+                break
+            except (OSError, asyncpg.PostgresError) as exc:  # DB not up / still starting
+                last_exc = exc
+                log.warning("postgres not ready (attempt %d/%d): %s", attempt, retries, exc)
+                await asyncio.sleep(delay)
+        if self._pool is None:
+            raise RuntimeError(f"could not connect to postgres at {self._dsn!r}: {last_exc}")
+        await self._pool.execute(_SCHEMA)
+        await self._migrate()
+
+    async def _migrate(self) -> None:
+        """Apply additive schema migrations for databases created by an older schema.
+
+        Fresh databases already get the full current schema from ``_SCHEMA``, so there are no
+        migrations to run yet. As the schema evolves, add steps here, e.g.:
+
+            await self._add_column_if_missing("thread_bindings", "new_col", "TEXT")
+        """
+        # (no migrations needed yet)
+
+    async def _add_column_if_missing(self, table: str, column: str, decl: str) -> None:
+        """Idempotently add a column (for additive migrations).
+
+        Table/column/decl are internal constants, not user input — safe to interpolate.
+        """
+        await self._db.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {decl}")
 
     async def close(self) -> None:
-        if self._db is not None:
-            await self._db.close()
-            self._db = None
+        if self._pool is not None:
+            await self._pool.close()
+            self._pool = None
 
     @property
-    def _conn(self) -> aiosqlite.Connection:
-        if self._db is None:
+    def _db(self) -> asyncpg.Pool:
+        if self._pool is None:
             raise RuntimeError("BindingStore.connect() was not called")
-        return self._db
+        return self._pool
 
     async def upsert(self, binding: Binding) -> None:
         """Insert or replace a binding, refreshing updated_at."""
-        await self._conn.execute(
+        await self._db.execute(
             """
             INSERT INTO thread_bindings
                 (thread_id, guild_id, source, lobby_room_id, room_url, slot_name,
-                 host, port, server_password_enc, status, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-            ON CONFLICT(thread_id) DO UPDATE SET
-                guild_id            = excluded.guild_id,
-                source              = excluded.source,
-                lobby_room_id       = excluded.lobby_room_id,
-                room_url            = excluded.room_url,
-                slot_name           = excluded.slot_name,
-                host                = excluded.host,
-                port                = excluded.port,
-                server_password_enc = excluded.server_password_enc,
-                status              = excluded.status,
-                updated_at          = datetime('now')
+                 host, port, server_password_enc, connect_password_enc, feed_mode, closed,
+                 status, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now())
+            ON CONFLICT (thread_id) DO UPDATE SET
+                guild_id             = EXCLUDED.guild_id,
+                source               = EXCLUDED.source,
+                lobby_room_id        = EXCLUDED.lobby_room_id,
+                room_url             = EXCLUDED.room_url,
+                slot_name            = EXCLUDED.slot_name,
+                host                 = EXCLUDED.host,
+                port                 = EXCLUDED.port,
+                server_password_enc  = EXCLUDED.server_password_enc,
+                connect_password_enc = EXCLUDED.connect_password_enc,
+                feed_mode            = EXCLUDED.feed_mode,
+                closed               = EXCLUDED.closed,
+                status               = EXCLUDED.status,
+                updated_at           = now()
             """,
-            (
-                binding.thread_id,
-                binding.guild_id,
-                binding.source.value,
-                binding.lobby_room_id,
-                binding.room_url,
-                binding.slot_name,
-                binding.host,
-                binding.port,
-                binding.server_password_enc,
-                binding.status.value,
-            ),
+            binding.thread_id,
+            binding.guild_id,
+            binding.source.value,
+            binding.lobby_room_id,
+            binding.room_url,
+            binding.slot_name,
+            binding.host,
+            binding.port,
+            binding.server_password_enc,
+            binding.connect_password_enc,
+            binding.feed_mode,
+            binding.closed,
+            binding.status.value,
         )
-        await self._conn.commit()
 
     async def get(self, thread_id: int) -> Binding | None:
-        async with self._conn.execute(
-            "SELECT * FROM thread_bindings WHERE thread_id = ?", (thread_id,)
-        ) as cur:
-            row = await cur.fetchone()
+        row = await self._db.fetchrow(
+            "SELECT * FROM thread_bindings WHERE thread_id = $1", thread_id
+        )
         return Binding.from_row(row) if row else None
 
     async def all(self) -> list[Binding]:
-        async with self._conn.execute("SELECT * FROM thread_bindings") as cur:
-            rows = await cur.fetchall()
+        rows = await self._db.fetch("SELECT * FROM thread_bindings")
         return [Binding.from_row(r) for r in rows]
 
     async def delete(self, thread_id: int) -> bool:
-        cur = await self._conn.execute(
-            "DELETE FROM thread_bindings WHERE thread_id = ?", (thread_id,)
+        row = await self._db.fetchrow(
+            "DELETE FROM thread_bindings WHERE thread_id = $1 RETURNING thread_id", thread_id
         )
-        await self._conn.commit()
-        return cur.rowcount > 0
+        return row is not None
+
+    async def reset_live_status(self) -> None:
+        """On startup nothing is connected — demote any persisted 'live' to 'disconnected'."""
+        await self._db.execute(
+            "UPDATE thread_bindings SET status = $1 WHERE status = $2",
+            Status.DISCONNECTED.value, Status.LIVE.value,
+        )
 
     async def set_status(self, thread_id: int, status: Status) -> None:
-        await self._conn.execute(
-            "UPDATE thread_bindings SET status = ?, updated_at = datetime('now') "
-            "WHERE thread_id = ?",
-            (status.value, thread_id),
+        await self._db.execute(
+            "UPDATE thread_bindings SET status = $1, updated_at = now() WHERE thread_id = $2",
+            status.value, thread_id,
         )
-        await self._conn.commit()
 
     async def set_host_port(self, thread_id: int, host: str, port: int) -> None:
         """Record the last-resolved coordinates (they can change on re-host)."""
-        await self._conn.execute(
-            "UPDATE thread_bindings SET host = ?, port = ?, updated_at = datetime('now') "
-            "WHERE thread_id = ?",
-            (host, port, thread_id),
+        await self._db.execute(
+            "UPDATE thread_bindings SET host = $1, port = $2, updated_at = now() "
+            "WHERE thread_id = $3",
+            host, port, thread_id,
         )
-        await self._conn.commit()
 
-    async def set_password(self, thread_id: int, server_password_enc: str | None) -> None:
-        await self._conn.execute(
-            "UPDATE thread_bindings SET server_password_enc = ?, updated_at = datetime('now') "
-            "WHERE thread_id = ?",
-            (server_password_enc, thread_id),
+    async def set_admin_password(self, thread_id: int, server_password_enc: str | None) -> None:
+        """Set the !admin login password (host.yaml server_password)."""
+        await self._db.execute(
+            "UPDATE thread_bindings SET server_password_enc = $1, updated_at = now() "
+            "WHERE thread_id = $2",
+            server_password_enc, thread_id,
         )
-        await self._conn.commit()
+
+    async def set_connect_password(self, thread_id: int, connect_password_enc: str | None) -> None:
+        """Set the join/connect password (host.yaml password)."""
+        await self._db.execute(
+            "UPDATE thread_bindings SET connect_password_enc = $1, updated_at = now() "
+            "WHERE thread_id = $2",
+            connect_password_enc, thread_id,
+        )
+
+    async def set_feed_mode(self, thread_id: int, mode: str) -> None:
+        await self._db.execute(
+            "UPDATE thread_bindings SET feed_mode = $1, updated_at = now() WHERE thread_id = $2",
+            mode, thread_id,
+        )
+
+    async def set_closed(self, thread_id: int, closed: bool) -> None:
+        await self._db.execute(
+            "UPDATE thread_bindings SET closed = $1, updated_at = now() WHERE thread_id = $2",
+            closed, thread_id,
+        )
 
     async def set_slot_name(self, thread_id: int, slot_name: str) -> None:
-        await self._conn.execute(
-            "UPDATE thread_bindings SET slot_name = ?, updated_at = datetime('now') "
-            "WHERE thread_id = ?",
-            (slot_name, thread_id),
+        await self._db.execute(
+            "UPDATE thread_bindings SET slot_name = $1, updated_at = now() WHERE thread_id = $2",
+            slot_name, thread_id,
         )
-        await self._conn.commit()
 
     # -- settings (key/value) --------------------------------------------
 
     async def get_setting(self, key: str) -> str | None:
-        async with self._conn.execute(
-            "SELECT value FROM settings WHERE key = ?", (key,)
-        ) as cur:
-            row = await cur.fetchone()
-        return row["value"] if row else None
+        return await self._db.fetchval("SELECT value FROM settings WHERE key = $1", key)
 
     async def set_setting(self, key: str, value: str) -> None:
-        await self._conn.execute(
-            "INSERT INTO settings (key, value) VALUES (?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (key, value),
+        await self._db.execute(
+            "INSERT INTO settings (key, value) VALUES ($1, $2) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            key, value,
         )
-        await self._conn.commit()
 
     # -- per-guild id sets (generic over a key prefix) -------------------
 
@@ -221,10 +281,9 @@ class BindingStore:
         await self.set_setting(f"{prefix}{guild_id}", json.dumps(sorted(ids)))
 
     async def _get_all_guild_id_sets(self, prefix: str) -> dict[int, set[int]]:
-        async with self._conn.execute(
-            "SELECT key, value FROM settings WHERE key LIKE ?", (prefix + "%",)
-        ) as cur:
-            rows = await cur.fetchall()
+        rows = await self._db.fetch(
+            "SELECT key, value FROM settings WHERE key LIKE $1", prefix + "%"
+        )
         return {
             int(row["key"][len(prefix):]): {int(x) for x in json.loads(row["value"])}
             for row in rows

@@ -222,3 +222,4 @@ __marimo__/
 /data/
 docker-compose.yaml
 *.sqlite3
+/pgdata/

@@ -13,6 +13,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from ..archipelago import feed
 from ..archipelago.resolver import extract_room_key
 from ..archipelago.supervisor import NotLiveError
 from ..db import Binding, Source, Status
@@ -36,28 +37,44 @@ async def _require_thread(interaction: discord.Interaction) -> discord.Thread | 
     return None
 
 
-class PasswordModal(discord.ui.Modal, title="Set room server password"):
-    """Private popup for entering the server/admin password.
+class PasswordModal(discord.ui.Modal, title="Set room passwords"):
+    """Private popup for the room's two Archipelago passwords (never shown in the channel):
 
-    A modal is shown only to the invoking user; the entered value is submitted directly to the bot
-    and never appears in the channel — the safe way to hand a secret to the bot on Discord.
+    - **Admin password** (host.yaml ``server_password``) — required for ``!admin`` actions.
+    - **Connect password** (host.yaml ``password``) — only if the room requires one to join.
+
+    A blank field leaves that password unchanged. Inputs are built per-instance so values can't
+    leak across concurrent modals.
     """
-
-    password: discord.ui.TextInput = discord.ui.TextInput(
-        label="Server (admin) password",
-        placeholder="The room's server_password (used for !admin login)",
-        style=discord.TextStyle.short,
-        required=True,
-        max_length=200,
-    )
 
     def __init__(self, cog: "APCog", thread_id: int) -> None:
         super().__init__()
         self._cog = cog
         self._thread_id = thread_id
+        self.admin: discord.ui.TextInput = discord.ui.TextInput(
+            label="Admin password (!admin login)",
+            placeholder="blank = leave unchanged",
+            style=discord.TextStyle.short,
+            required=False,
+            max_length=200,
+        )
+        self.connect: discord.ui.TextInput = discord.ui.TextInput(
+            label="Connect/join password (optional)",
+            placeholder="only if the room needs one to join; blank = unchanged",
+            style=discord.TextStyle.short,
+            required=False,
+            max_length=200,
+        )
+        self.add_item(self.admin)
+        self.add_item(self.connect)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        await self._cog._store_password(interaction, self._thread_id, str(self.password.value))
+        await self._cog._store_passwords(
+            interaction,
+            self._thread_id,
+            admin=str(self.admin.value),
+            connect=str(self.connect.value),
+        )
 
 
 class SlotModal(discord.ui.Modal, title="Set spectator slot name"):
@@ -162,7 +179,7 @@ class APCog(commands.Cog):
         )
         await self._save_and_start(interaction, binding, note=f"Bound to {host}:{port_s}.")
 
-    @ap.command(name="password", description="Set/replace the server (admin) password (private popup).")
+    @ap.command(name="password", description="Set the room's admin/connect passwords (private popup).")
     async def password(self, interaction: discord.Interaction) -> None:
         thread = await _require_thread(interaction)
         if thread is None:
@@ -177,12 +194,28 @@ class APCog(commands.Cog):
         # Collect the secret via a modal so it never appears in the channel.
         await interaction.response.send_modal(PasswordModal(self, thread.id))
 
-    async def _store_password(
-        self, interaction: discord.Interaction, thread_id: int, password: str
+    async def _store_passwords(
+        self, interaction: discord.Interaction, thread_id: int, *, admin: str, connect: str
     ) -> None:
-        await self.bot.store.set_password(thread_id, self.bot.secrets.encrypt(password))
-        self.bot.supervisor.start(thread_id)  # (re)connect now that we have a password
-        await interaction.response.send_message("Password stored (encrypted).", ephemeral=True)
+        # Blank field = leave that password unchanged.
+        updated: list[str] = []
+        if admin.strip():
+            await self.bot.store.set_admin_password(thread_id, self.bot.secrets.encrypt(admin.strip()))
+            updated.append("admin password")
+        if connect.strip():
+            await self.bot.store.set_connect_password(
+                thread_id, self.bot.secrets.encrypt(connect.strip())
+            )
+            updated.append("connect password")
+        if not updated:
+            await interaction.response.send_message(
+                "No changes — both fields were blank.", ephemeral=True
+            )
+            return
+        self.bot.supervisor.start(thread_id)  # (re)connect now that credentials changed
+        await interaction.response.send_message(
+            "Stored (encrypted): " + ", ".join(updated) + ".", ephemeral=True
+        )
 
     @ap.command(name="slot", description="Set the Archipelago spectator slot the bot connects as.")
     async def slot(self, interaction: discord.Interaction) -> None:
@@ -223,6 +256,73 @@ class APCog(commands.Cog):
             f"Spectator slot set to `{slot_name}`.", ephemeral=True
         )
 
+    @ap.command(name="feed", description="Set/adjust what room activity is relayed into this thread.")
+    @app_commands.describe(
+        preset="Quick preset (overrides the per-category toggles below)",
+        items="Relay item send/receive events",
+        hints="Relay hints",
+        chat="Relay chat",
+        joins="Relay joins/leaves",
+        progress="Relay goals/releases/collects",
+        commands="Relay command/server output",
+        item_level="For item events, which item importance to include",
+    )
+    @app_commands.choices(
+        preset=[app_commands.Choice(name=label, value=value)
+                for value, label in feed.PRESET_CHOICES],
+        item_level=[app_commands.Choice(name=label, value=value)
+                    for value, label in feed.ITEM_LEVEL_CHOICES],
+    )
+    async def feed(
+        self,
+        interaction: discord.Interaction,
+        preset: app_commands.Choice[str] | None = None,
+        items: bool | None = None,
+        hints: bool | None = None,
+        chat: bool | None = None,
+        joins: bool | None = None,
+        progress: bool | None = None,
+        commands: bool | None = None,
+        item_level: app_commands.Choice[str] | None = None,
+    ) -> None:
+        thread = await _require_thread(interaction)
+        if thread is None:
+            return
+        binding = await self.bot.store.get(thread.id)
+        if binding is None:
+            await interaction.response.send_message(
+                "This thread isn't bound yet. Use `/ap lobby`, `/ap room`, or `/ap bind` first.",
+                ephemeral=True,
+            )
+            return
+
+        toggles = {"items": items, "hints": hints, "chat": chat, "joins": joins,
+                   "progress": progress, "commands": commands}
+        specified = {cat: on for cat, on in toggles.items() if on is not None}
+
+        if preset is not None:
+            new_mode = preset.value
+        elif not specified and item_level is None:
+            # Nothing to change — just report the current filter.
+            await interaction.response.send_message(
+                f"Current feed filter: **{feed.describe(binding.feed_mode)}**", ephemeral=True
+            )
+            return
+        else:
+            # Compose on top of the current filter (start from its expanded category set).
+            cats, level = feed.expand(binding.feed_mode)
+            for cat, on in specified.items():
+                cats.add(cat) if on else cats.discard(cat)
+            if item_level is not None:
+                level = item_level.value
+            new_mode = feed.to_mode(cats, level)
+
+        await self.bot.store.set_feed_mode(thread.id, new_mode)
+        self.bot.supervisor.set_feed_mode(thread.id, new_mode)  # applies live if connected
+        await interaction.response.send_message(
+            f"Feed filter set to **{feed.describe(new_mode)}** for this thread.", ephemeral=True
+        )
+
     @ap.command(name="status", description="Show this thread's room binding and connection state.")
     async def status(self, interaction: discord.Interaction) -> None:
         thread = await _require_thread(interaction)
@@ -236,15 +336,50 @@ class APCog(commands.Cog):
         target = binding.lobby_room_id or binding.room_url or (
             f"{binding.host}:{binding.port}" if binding.host else "?"
         )
-        has_pw = "yes" if binding.server_password_enc else "no"
+        admin_pw = "yes" if binding.server_password_enc else "no"
+        connect_pw = "yes" if binding.connect_password_enc else "no"
         await interaction.response.send_message(
             f"**Source:** {binding.source.value}\n"
             f"**Target:** {target}\n"
             f"**Spectator slot:** {f'`{binding.slot_name}`' if binding.slot_name else '— (set `/ap slot`)'}\n"
             f"**Last host:port:** {binding.host or '—'}:{binding.port or '—'}\n"
-            f"**Password set:** {has_pw}\n"
-            f"**State:** {'LIVE' if live else binding.status.value}",
+            f"**Admin password:** {admin_pw}   **Connect password:** {connect_pw}\n"
+            f"**Feed relay:** {binding.feed_mode}\n"
+            f"**State:** {'CLOSED' if binding.closed else ('LIVE' if live else binding.status.value)}",
             ephemeral=True,
+        )
+
+    @ap.command(name="close", description="Close this room: disconnect and stop reconnecting (keeps the binding).")
+    async def close(self, interaction: discord.Interaction) -> None:
+        thread = await _require_thread(interaction)
+        if thread is None:
+            return
+        binding = await self.bot.store.get(thread.id)
+        if binding is None:
+            await interaction.response.send_message("This thread is not bound.", ephemeral=True)
+            return
+        await self.bot.store.set_closed(thread.id, True)
+        await self.bot.supervisor.stop(thread.id)  # disconnect + cancel tasks
+        await interaction.response.send_message(
+            "Room **closed** — disconnected and won't reconnect. Config is kept; `/ap open` to reopen.",
+            ephemeral=True,
+        )
+
+    @ap.command(name="open", description="Reopen a closed room (it will reconnect on demand).")
+    async def open(self, interaction: discord.Interaction) -> None:
+        thread = await _require_thread(interaction)
+        if thread is None:
+            return
+        binding = await self.bot.store.get(thread.id)
+        if binding is None:
+            await interaction.response.send_message("This thread is not bound.", ephemeral=True)
+            return
+        if not binding.closed:
+            await interaction.response.send_message("This room isn't closed.", ephemeral=True)
+            return
+        await self.bot.store.set_closed(thread.id, False)
+        await interaction.response.send_message(
+            "Room **reopened** — it will connect on the next command.", ephemeral=True
         )
 
     @ap.command(name="unbind", description="Disconnect and forget this thread's room binding.")
@@ -265,6 +400,8 @@ class APCog(commands.Cog):
         existing = await self.bot.store.get(binding.thread_id)
         if existing and existing.server_password_enc and not binding.server_password_enc:
             binding.server_password_enc = existing.server_password_enc
+        if existing and existing.connect_password_enc and not binding.connect_password_enc:
+            binding.connect_password_enc = existing.connect_password_enc
         if existing and existing.slot_name and not binding.slot_name:
             binding.slot_name = existing.slot_name
         await self.bot.store.upsert(binding)
@@ -407,12 +544,20 @@ class APCog(commands.Cog):
         thread = await _require_thread(interaction)
         if thread is None:
             return
+        binding = await self.bot.store.get(thread.id)
+        if binding is not None and binding.closed:
+            await interaction.response.send_message(
+                "This room is **closed**. Use `/ap open` to reopen it.", ephemeral=True
+            )
+            return
         await interaction.response.defer(thinking=True)
         try:
             result = await self.bot.supervisor.run_admin(thread.id, command)
         except NotLiveError:
             await interaction.followup.send(
-                "This room isn't connected yet. Check `/ap status`.", ephemeral=True
+                "Couldn't reach the room — it may be idle, down, or not created yet. "
+                "Try again in a moment, or check `/ap status`.",
+                ephemeral=True,
             )
             return
         except LobbyApiError as exc:
