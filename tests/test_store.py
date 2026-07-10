@@ -49,7 +49,13 @@ async def test_per_guild_settings_isolation(store):
     await store.set_privileged_role_ids(100, {11, 22})
     await store.set_privileged_role_ids(200, {33})
     await store.set_guild_admin_ids(100, {7})
+    await store.set_allowed_channel_ids(100, {555})
+    await store.set_allowed_channel_ids(200, {666, 777})
     assert await store.get_privileged_role_ids(100) == {11, 22}
     assert await store.get_privileged_role_ids(200) == {33}
     assert await store.get_all_privileged_role_ids() == {100: {11, 22}, 200: {33}}
+    assert await store.get_all_guild_admin_ids() == {100: {7}}
+    # allowed channels are stored under their own prefix and don't leak into the other id-sets.
+    assert await store.get_allowed_channel_ids(100) == {555}
+    assert await store.get_all_allowed_channel_ids() == {100: {555}, 200: {666, 777}}
     assert await store.get_all_guild_admin_ids() == {100: {7}}

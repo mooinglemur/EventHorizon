@@ -13,10 +13,13 @@ import asyncpg
 log = logging.getLogger(__name__)
 
 # Per-guild id-set settings, stored as JSON under "<prefix><guild_id>":
-#   privileged_role_ids:<guild_id>  -> role ids allowed to use /ap   (runtime, via /ap grant)
+#   privileged_role_ids:<guild_id>  -> role ids allowed to use /ap        (runtime, via /ap grant)
 #   guild_admins:<guild_id>         -> user ids who administer the bot in that guild
+#   allowed_channel_ids:<guild_id>  -> forum channel ids where /ap may operate (via
+#                                      /ap access channel_add; empty/unset -> allowed in any thread)
 _PRIVILEGED_ROLES_PREFIX = "privileged_role_ids:"
 _GUILD_ADMINS_PREFIX = "guild_admins:"
+_ALLOWED_CHANNELS_PREFIX = "allowed_channel_ids:"
 
 
 class Source(str, enum.Enum):
@@ -308,6 +311,16 @@ class BindingStore:
 
     async def get_all_guild_admin_ids(self) -> dict[int, set[int]]:
         return await self._get_all_guild_id_sets(_GUILD_ADMINS_PREFIX)
+
+    # allowed forum channels (per guild): where /ap may operate. Empty/unset == any thread.
+    async def get_allowed_channel_ids(self, guild_id: int) -> set[int] | None:
+        return await self._get_guild_id_set(_ALLOWED_CHANNELS_PREFIX, guild_id)
+
+    async def set_allowed_channel_ids(self, guild_id: int, ids: set[int]) -> None:
+        await self._set_guild_id_set(_ALLOWED_CHANNELS_PREFIX, guild_id, ids)
+
+    async def get_all_allowed_channel_ids(self) -> dict[int, set[int]]:
+        return await self._get_all_guild_id_sets(_ALLOWED_CHANNELS_PREFIX)
 
 
 def with_updates(binding: Binding, **changes) -> Binding:

@@ -29,6 +29,8 @@ class EventHorizonBot(commands.Bot):
         # Per-guild permission state, loaded from the DB in setup_hook.
         self.guild_admin_ids: dict[int, set[int]] = {}       # users who administer the bot per guild
         self.privileged_role_ids: dict[int, set[int]] = {}   # roles allowed to use /ap per guild
+        self.allowed_channel_ids: dict[int, set[int]] = {}   # forum channels /ap may operate in
+        #                                                      (empty for a guild == any thread)
         self.lobby = LobbyClient(config.lobby_api_base, config.lobby_api_key)
         self.resolver = Resolver(self.lobby, self.secrets)
         self.supervisor = Supervisor(
@@ -82,9 +84,10 @@ class EventHorizonBot(commands.Bot):
     # -- permissions ------------------------------------------------------
 
     async def _load_permissions(self) -> None:
-        """Load persisted per-guild admins and privileged roles from the DB."""
+        """Load persisted per-guild admins, privileged roles, and channel allowlists from the DB."""
         self.guild_admin_ids = await self.store.get_all_guild_admin_ids()
         self.privileged_role_ids = await self.store.get_all_privileged_role_ids()
+        self.allowed_channel_ids = await self.store.get_all_allowed_channel_ids()
 
     def is_super_admin(self, member: discord.abc.User) -> bool:
         """True for the (optional) global super-admins (AP_SUPER_ADMIN_IDS)."""
@@ -122,6 +125,31 @@ class EventHorizonBot(commands.Bot):
             return
         roles.discard(role_id)
         await self.store.set_privileged_role_ids(guild_id, roles)
+
+    def is_channel_allowed(self, guild_id: int | None, channel_id: int | None) -> bool:
+        """True if /ap may operate in this channel. Empty allowlist for a guild == any thread.
+
+        ``channel_id`` is the thread's parent channel (the forum channel). A guild with no configured
+        allowlist is unrestricted, so existing installs keep working until an admin scopes it.
+        """
+        if guild_id is None:
+            return False
+        allowed = self.allowed_channel_ids.get(guild_id)
+        if not allowed:
+            return True
+        return channel_id in allowed
+
+    async def add_allowed_channel(self, guild_id: int, channel_id: int) -> None:
+        channels = self.allowed_channel_ids.setdefault(guild_id, set())
+        channels.add(channel_id)
+        await self.store.set_allowed_channel_ids(guild_id, channels)
+
+    async def remove_allowed_channel(self, guild_id: int, channel_id: int) -> None:
+        channels = self.allowed_channel_ids.get(guild_id)
+        if not channels:
+            return
+        channels.discard(channel_id)
+        await self.store.set_allowed_channel_ids(guild_id, channels)
 
     async def add_guild_admin(self, guild_id: int, user_id: int) -> None:
         admins = self.guild_admin_ids.setdefault(guild_id, set())

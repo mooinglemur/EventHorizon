@@ -29,12 +29,19 @@ def _bot(interaction: discord.Interaction):
 
 async def _require_thread(interaction: discord.Interaction) -> discord.Thread | None:
     channel = interaction.channel
-    if isinstance(channel, discord.Thread):
-        return channel
-    await interaction.response.send_message(
-        "Run this inside the room's forum thread.", ephemeral=True
-    )
-    return None
+    if not isinstance(channel, discord.Thread):
+        await interaction.response.send_message(
+            "Run this inside the room's forum thread.", ephemeral=True
+        )
+        return None
+    if not _bot(interaction).is_channel_allowed(interaction.guild_id, channel.parent_id):
+        await interaction.response.send_message(
+            "`/ap` isn't enabled in this channel. A bot admin can allow it with "
+            "`/ap access channel_add`.",
+            ephemeral=True,
+        )
+        return None
+    return channel
 
 
 class PasswordModal(discord.ui.Modal, title="Set room passwords"):
@@ -115,6 +122,16 @@ class APGroup(app_commands.Group):
 
 class APCog(commands.Cog):
     ap = APGroup(name="ap", description="Archipelago room administration")
+    # Access control lives in a nested group so the top-level /ap stays under Discord's 25-subcommand
+    # cap. It must be an APGroup (not a plain Group): discord.py runs the *immediate* parent's
+    # interaction_check for nested commands and does not walk up to /ap, so the access group needs its
+    # own is_privileged gate — the list subcommands (admins/roles/channels) rely on it. Mutating
+    # subcommands additionally enforce admin via _require_guild_admin.
+    access = APGroup(
+        name="access",
+        description="Manage who may use /ap and in which channels (admins only)",
+        parent=ap,
+    )
 
     def __init__(self, bot) -> None:
         self.bot = bot
@@ -427,7 +444,7 @@ class APCog(commands.Cog):
         )
         return False
 
-    @ap.command(name="admin_add", description="Add a bot admin for this server (admins only).")
+    @access.command(name="admin_add", description="Add a bot admin for this server (admins only).")
     @app_commands.describe(user="User to grant bot-admin (can manage roles and admins here)")
     async def admin_add(self, interaction: discord.Interaction, user: discord.User) -> None:
         if not await self._require_guild_admin(interaction):
@@ -437,7 +454,9 @@ class APCog(commands.Cog):
             f"Added {user.mention} as a bot admin for this server.", ephemeral=True
         )
 
-    @ap.command(name="admin_remove", description="Remove a bot admin for this server (admins only).")
+    @access.command(
+        name="admin_remove", description="Remove a bot admin for this server (admins only)."
+    )
     @app_commands.describe(user="User to remove from this server's bot admins")
     async def admin_remove(self, interaction: discord.Interaction, user: discord.User) -> None:
         if not await self._require_guild_admin(interaction):
@@ -456,7 +475,7 @@ class APCog(commands.Cog):
             f"Removed {user.mention} as a bot admin for this server.", ephemeral=True
         )
 
-    @ap.command(name="admins", description="List this server's bot admins.")
+    @access.command(name="admins", description="List this server's bot admins.")
     async def admins(self, interaction: discord.Interaction) -> None:
         if interaction.guild_id is None:
             await interaction.response.send_message("Run this in a server.", ephemeral=True)
@@ -470,7 +489,9 @@ class APCog(commands.Cog):
             ephemeral=True,
         )
 
-    @ap.command(name="grant", description="Grant a role permission to use /ap here (admins only).")
+    @access.command(
+        name="grant", description="Grant a role permission to use /ap here (admins only)."
+    )
     @app_commands.describe(role="Role whose members may use /ap commands in this server")
     async def grant(self, interaction: discord.Interaction, role: discord.Role) -> None:
         if not await self._require_guild_admin(interaction):
@@ -480,7 +501,9 @@ class APCog(commands.Cog):
             f"Granted `/ap` access to {role.mention} in this server.", ephemeral=True
         )
 
-    @ap.command(name="revoke", description="Revoke a role's /ap permission here (admins only).")
+    @access.command(
+        name="revoke", description="Revoke a role's /ap permission here (admins only)."
+    )
     @app_commands.describe(role="Role to remove from this server's privileged list")
     async def revoke(self, interaction: discord.Interaction, role: discord.Role) -> None:
         if not await self._require_guild_admin(interaction):
@@ -490,7 +513,7 @@ class APCog(commands.Cog):
             f"Revoked `/ap` access from {role.mention} in this server.", ephemeral=True
         )
 
-    @ap.command(name="roles", description="List roles allowed to use /ap in this server.")
+    @access.command(name="roles", description="List roles allowed to use /ap in this server.")
     async def roles(self, interaction: discord.Interaction) -> None:
         if interaction.guild_id is None:
             await interaction.response.send_message("Run this in a server.", ephemeral=True)
@@ -499,6 +522,62 @@ class APCog(commands.Cog):
         lines = [f"<@&{rid}>" for rid in ids] or ["(none — admins only)"]
         await interaction.response.send_message(
             "**Privileged roles (this server):**\n" + "\n".join(lines), ephemeral=True
+        )
+
+    @access.command(
+        name="channel_add",
+        description="Allow /ap in a forum channel's threads (admins only).",
+    )
+    @app_commands.describe(channel="Forum channel whose threads may use /ap")
+    async def channel_add(
+        self, interaction: discord.Interaction, channel: discord.ForumChannel
+    ) -> None:
+        if not await self._require_guild_admin(interaction):
+            return
+        await self.bot.add_allowed_channel(interaction.guild_id, channel.id)
+        await interaction.response.send_message(
+            f"`/ap` is now allowed in {channel.mention}. (Restricting to specific channels; "
+            "run `/ap access channels` to see the list.)",
+            ephemeral=True,
+        )
+
+    @access.command(
+        name="channel_remove",
+        description="Stop allowing /ap in a forum channel (admins only).",
+    )
+    @app_commands.describe(channel="Forum channel to remove from the /ap allowlist")
+    async def channel_remove(
+        self, interaction: discord.Interaction, channel: discord.ForumChannel
+    ) -> None:
+        if not await self._require_guild_admin(interaction):
+            return
+        await self.bot.remove_allowed_channel(interaction.guild_id, channel.id)
+        remaining = self.bot.allowed_channel_ids.get(interaction.guild_id, set())
+        note = (
+            " The allowlist is now empty, so `/ap` works in **any** thread again."
+            if not remaining
+            else ""
+        )
+        await interaction.response.send_message(
+            f"`/ap` is no longer allowed in {channel.mention}.{note}", ephemeral=True
+        )
+
+    @access.command(name="channels", description="List forum channels where /ap is allowed.")
+    async def channels(self, interaction: discord.Interaction) -> None:
+        if interaction.guild_id is None:
+            await interaction.response.send_message("Run this in a server.", ephemeral=True)
+            return
+        ids = sorted(self.bot.allowed_channel_ids.get(interaction.guild_id, set()))
+        if not ids:
+            await interaction.response.send_message(
+                "**Allowed channels (this server):** (none set — `/ap` works in any thread). "
+                "Add one with `/ap access channel_add` to restrict it.",
+                ephemeral=True,
+            )
+            return
+        lines = "\n".join(f"<#{cid}>" for cid in ids)
+        await interaction.response.send_message(
+            "**Allowed channels (this server):**\n" + lines, ephemeral=True
         )
 
     # ================= Admin action commands =================

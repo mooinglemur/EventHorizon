@@ -53,8 +53,12 @@ app register slash commands — global and guild).
 - **Message Content** — enable this. The bot uses it to read message bodies for auto-detecting an
   `archipelago.gg/room/…` link in a thread's posts. If you never use auto-detect, you can leave it
   off (`/ap room` / `/ap bind` don't need it). It does **not** need history — just current posts.
-- **Server Members** and **Presence** — **not** needed. (`interaction.user` already carries the
-  member's roles, and the guild owner id comes with the guild object.)
+- **Server Members** — not needed by Phase 1 (`interaction.user` already carries the member's roles,
+  and the guild owner id comes with the guild object). It is **enabled on the reference app** ahead of
+  a future per-multiworld-role feature that will match lobby-YAML Discord IDs to guild members — but
+  the bot code doesn't request it yet (`Intents.default()` omits it; a future change sets
+  `intents.members = True`).
+- **Presence** — **not** needed.
 
 **Bot permissions** (grant to the bot's role in the forum channels it manages):
 
@@ -72,15 +76,20 @@ app register slash commands — global and guild).
 No permission is needed to pop up **modals** (`/ap password`, `/ap slot`) — that's part of the
 interaction flow.
 
-Convenience invite URL (the `permissions` integer is exactly the table above; regenerate via the
-Developer Portal → OAuth2 → URL Generator if you change the set):
+The table above is what EventHorizon actually uses today. The reference instance, however, is
+invited with a broader forward-looking set (voice, events, extra thread/moderation perms) so new
+features won't need re-authorization — see **Permissive Discord bot permissions** below for the full
+breakdown. That set is integer `7729013027368912`:
 
 ```
-https://discord.com/oauth2/authorize?client_id=<YOUR_APP_ID>&scope=bot+applications.commands&permissions=292057853072
+https://discord.com/oauth2/authorize?client_id=<YOUR_APP_ID>&scope=bot+applications.commands&permissions=7729013027368912
 ```
 
-*Phase 2 (deferred) will additionally need **Create Public Threads** (auto-create forum posts) and
-**Mention Everyone** (to ping a non-mentionable role).*
+To invite with only the minimal, currently-used set instead, use `permissions=292057853072`.
+Regenerate either via Developer Portal → OAuth2 → URL Generator if you change the set.
+
+*Phase 2 (deferred) will additionally need **Mention Everyone** (to ping a non-mentionable role);
+**Create Public Threads** is already included in the permissive set above.*
 
 ## Commands
 
@@ -90,8 +99,16 @@ Binding: `/ap lobby`, `/ap room`, `/ap bind`, `/ap slot`, `/ap password`, `/ap f
 `/ap open` reverses it. `/ap unbind` deletes the binding entirely.
 Admin: `/ap players`, `/ap release`, `/ap send`, `/ap hint`, `/ap option`, `/ap collect`, `/ap say`.
 
-Access control (admins only): `/ap admin_add`, `/ap admin_remove`, `/ap admins` manage this
-server's bot admins; `/ap grant`, `/ap revoke`, `/ap roles` manage which roles may use `/ap`.
+Access control (admins only, under the `/ap access` subgroup): `/ap access admin_add`,
+`/ap access admin_remove`, `/ap access admins` manage this server's bot admins; `/ap access grant`,
+`/ap access revoke`, `/ap access roles` manage which roles may use `/ap`; `/ap access channel_add`,
+`/ap access channel_remove`, `/ap access channels` control which forum channels `/ap` works in.
+
+**Channel scoping:** by default `/ap` works in **any** thread. Once an admin adds one or more forum
+channels with `/ap access channel_add #forum`, `/ap` is restricted to threads in those channels
+(binding and admin commands elsewhere are refused). Removing the last allowed channel returns to the
+"any thread" default. (Access-control is nested under `/ap access` to stay within Discord's
+25-subcommand-per-command limit.)
 
 ## Bootstrap & permissions
 
@@ -102,10 +119,10 @@ Only `DISCORD_TOKEN` is required to run. Permissions form three tiers:
 2. **Per-guild bot admins** — stored in the database, one list per server. When the bot is added to
    a server, **whoever invited it becomes that server's initial admin automatically** (determined
    from the audit log's bot-add entry, falling back to the server owner if the bot lacks the
-   *View Audit Log* permission). Admins manage the server's admins and roles: `/ap admin_add`,
-   `/ap admin_remove`, `/ap admins`.
+   *View Audit Log* permission). Admins manage the server's admins and roles: `/ap access admin_add`,
+   `/ap access admin_remove`, `/ap access admins`.
 3. **Privileged roles** — per-guild; members may run operational `/ap` commands. Admins manage them
-   with `/ap grant @Role`, `/ap revoke @Role`, `/ap roles`.
+   with `/ap access grant @Role`, `/ap access revoke @Role`, `/ap access roles`.
 
 So a fresh server needs no config: the inviter is the admin and grants roles from there. Removing
 the last admin is blocked when there are no super-admins, to avoid locking a server out.
@@ -170,3 +187,47 @@ every push and PR, with a Postgres service container providing `DATABASE_URL`.
 
 Phase 1 (per-thread binding + admin control) is implemented here. Phase 2 (hashtag-driven
 auto-thread creation + role ping) is deferred and depends on a new privileged lobby API endpoint.
+
+## Permissive Discord bot permissions
+
+These are the permissions that EventHorizon may end up using as it gets developed, so the reference instance of the bot has been created with this set of permissions.
+
+Integer: **7729013027368912**
+General Permissions:
+- View Audit Log
+- Manage Roles
+- Manage Channels
+- View Channels
+- Manage Events
+- Create Events
+- Moderate Members
+Text Permissions:
+- Send Messages
+- Create Public Threads
+- Create Private Threads
+- Send Messages in Threads
+- Manage Messages
+- Pin Messages
+- Manage Threads
+- Embed Links
+- Attach Files
+- Read Message History
+- Use External Emojis
+- Use External Stickers
+- Add Reactions
+- Create Polls
+- Bypass Slowmode
+- Send Voice Messages
+Voice Permissions:
+- Connect
+- Speak
+- Video
+- Mute Members
+- Deafen Members
+- Move Members
+- Use Voice Activity
+- Priority Speaker
+- Request To Speak
+- Use Soundboard
+- Use External Sounds
+- Set Voice Channel Status
