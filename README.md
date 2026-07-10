@@ -102,13 +102,14 @@ Admin: `/ap players`, `/ap release`, `/ap send`, `/ap hint`, `/ap option`, `/ap 
 Access control (admins only, under the `/ap access` subgroup): `/ap access admin_add`,
 `/ap access admin_remove`, `/ap access admins` manage this server's bot admins; `/ap access grant`,
 `/ap access revoke`, `/ap access roles` manage which roles may use `/ap`; `/ap access channel_add`,
-`/ap access channel_remove`, `/ap access channels` control which forum channels `/ap` works in.
+`/ap access channel_remove`, `/ap access channels` control which channels `/ap` works in.
 
-**Channel scoping:** by default `/ap` works in **any** thread. Once an admin adds one or more forum
-channels with `/ap access channel_add #forum`, `/ap` is restricted to threads in those channels
-(binding and admin commands elsewhere are refused). Removing the last allowed channel returns to the
-"any thread" default. (Access-control is nested under `/ap access` to stay within Discord's
-25-subcommand-per-command limit.)
+**Channel scoping:** the bot works in **any** kind of thread — forum posts *and* threads inside a
+text/announcement channel. By default `/ap` is allowed in any thread. Once an admin adds one or more
+channels with `/ap access channel_add #channel` (forum or text), `/ap` is restricted to threads in
+those channels (binding and admin commands elsewhere are refused). Removing the last allowed channel
+returns to the "any thread" default. (Access-control is nested under `/ap access` to stay within
+Discord's 25-subcommand-per-command limit.)
 
 ## Bootstrap & permissions
 

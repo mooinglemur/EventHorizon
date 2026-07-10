@@ -526,11 +526,13 @@ class APCog(commands.Cog):
 
     @access.command(
         name="channel_add",
-        description="Allow /ap in a forum channel's threads (admins only).",
+        description="Allow /ap in a channel's threads (forum or text) (admins only).",
     )
-    @app_commands.describe(channel="Forum channel whose threads may use /ap")
+    @app_commands.describe(channel="Forum or text channel whose threads may use /ap")
     async def channel_add(
-        self, interaction: discord.Interaction, channel: discord.ForumChannel
+        self,
+        interaction: discord.Interaction,
+        channel: discord.ForumChannel | discord.TextChannel,
     ) -> None:
         if not await self._require_guild_admin(interaction):
             return
@@ -543,11 +545,13 @@ class APCog(commands.Cog):
 
     @access.command(
         name="channel_remove",
-        description="Stop allowing /ap in a forum channel (admins only).",
+        description="Stop allowing /ap in a channel (admins only).",
     )
-    @app_commands.describe(channel="Forum channel to remove from the /ap allowlist")
+    @app_commands.describe(channel="Forum or text channel to remove from the /ap allowlist")
     async def channel_remove(
-        self, interaction: discord.Interaction, channel: discord.ForumChannel
+        self,
+        interaction: discord.Interaction,
+        channel: discord.ForumChannel | discord.TextChannel,
     ) -> None:
         if not await self._require_guild_admin(interaction):
             return
@@ -562,7 +566,7 @@ class APCog(commands.Cog):
             f"`/ap` is no longer allowed in {channel.mention}.{note}", ephemeral=True
         )
 
-    @access.command(name="channels", description="List forum channels where /ap is allowed.")
+    @access.command(name="channels", description="List channels where /ap is allowed.")
     async def channels(self, interaction: discord.Interaction) -> None:
         if interaction.guild_id is None:
             await interaction.response.send_message("Run this in a server.", ephemeral=True)
