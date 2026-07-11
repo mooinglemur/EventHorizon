@@ -17,9 +17,12 @@ log = logging.getLogger(__name__)
 #   guild_admins:<guild_id>         -> user ids who administer the bot in that guild
 #   allowed_channel_ids:<guild_id>  -> forum channel ids where /ap may operate (via
 #                                      /ap access channel_add; empty/unset -> allowed in any thread)
+#   watched_hashtags:<guild_id>     -> lobby hashtags (strings) this guild watches for auto-tracking
+#                                      (via /ap watch add; empty/unset -> watches nothing)
 _PRIVILEGED_ROLES_PREFIX = "privileged_role_ids:"
 _GUILD_ADMINS_PREFIX = "guild_admins:"
 _ALLOWED_CHANNELS_PREFIX = "allowed_channel_ids:"
+_WATCHED_HASHTAGS_PREFIX = "watched_hashtags:"
 
 
 class Source(str, enum.Enum):
@@ -292,6 +295,24 @@ class BindingStore:
             for row in rows
         }
 
+    # -- per-guild string sets (generic over a key prefix) ---------------
+
+    async def _get_guild_str_set(self, prefix: str, guild_id: int) -> set[str] | None:
+        raw = await self.get_setting(f"{prefix}{guild_id}")
+        return {str(x) for x in json.loads(raw)} if raw is not None else None
+
+    async def _set_guild_str_set(self, prefix: str, guild_id: int, values: set[str]) -> None:
+        await self.set_setting(f"{prefix}{guild_id}", json.dumps(sorted(values)))
+
+    async def _get_all_guild_str_sets(self, prefix: str) -> dict[int, set[str]]:
+        rows = await self._db.fetch(
+            "SELECT key, value FROM settings WHERE key LIKE $1", prefix + "%"
+        )
+        return {
+            int(row["key"][len(prefix):]): {str(x) for x in json.loads(row["value"])}
+            for row in rows
+        }
+
     # privileged roles (per guild)
     async def get_privileged_role_ids(self, guild_id: int) -> set[int] | None:
         return await self._get_guild_id_set(_PRIVILEGED_ROLES_PREFIX, guild_id)
@@ -321,6 +342,16 @@ class BindingStore:
 
     async def get_all_allowed_channel_ids(self) -> dict[int, set[int]]:
         return await self._get_all_guild_id_sets(_ALLOWED_CHANNELS_PREFIX)
+
+    # watched lobby hashtags (per guild): normalized tag strings (no '#'). Empty/unset == none.
+    async def get_watched_hashtags(self, guild_id: int) -> set[str] | None:
+        return await self._get_guild_str_set(_WATCHED_HASHTAGS_PREFIX, guild_id)
+
+    async def set_watched_hashtags(self, guild_id: int, tags: set[str]) -> None:
+        await self._set_guild_str_set(_WATCHED_HASHTAGS_PREFIX, guild_id, tags)
+
+    async def get_all_watched_hashtags(self) -> dict[int, set[str]]:
+        return await self._get_all_guild_str_sets(_WATCHED_HASHTAGS_PREFIX)
 
 
 def with_updates(binding: Binding, **changes) -> Binding:

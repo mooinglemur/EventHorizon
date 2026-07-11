@@ -13,6 +13,7 @@ from .config import Config
 from .crypto import SecretBox
 from .db import BindingStore
 from .lobby_api import LobbyClient
+from .lobby_watcher import LobbyWatcher, WatchEvent
 
 log = logging.getLogger(__name__)
 
@@ -31,12 +32,19 @@ class EventHorizonBot(commands.Bot):
         self.privileged_role_ids: dict[int, set[int]] = {}   # roles allowed to use /ap per guild
         self.allowed_channel_ids: dict[int, set[int]] = {}   # forum channels /ap may operate in
         #                                                      (empty for a guild == any thread)
+        self.watched_hashtags: dict[int, set[str]] = {}      # lobby hashtags each guild auto-tracks
         self.lobby = LobbyClient(config.lobby_api_base, config.lobby_api_key)
         self.resolver = Resolver(self.lobby, self.secrets)
         self.supervisor = Supervisor(
             store=self.store,
             resolver=self.resolver,
             feed_sink=self._relay_to_thread,
+        )
+        self.lobby_watcher = LobbyWatcher(
+            lobby=self.lobby,
+            watched_provider=lambda: self.watched_hashtags,
+            on_event=self._on_lobby_event,
+            interval=config.lobby_poll_seconds,
         )
 
     # -- lifecycle --------------------------------------------------------
@@ -53,6 +61,19 @@ class EventHorizonBot(commands.Bot):
         await self.tree.sync()
 
         await self.supervisor.rehydrate()
+        self._start_lobby_watcher()
+
+    def _start_lobby_watcher(self) -> None:
+        """Start the lobby poll loop, unless disabled or unusable (no API key)."""
+        if self.config.lobby_poll_seconds <= 0:
+            log.info("lobby watcher disabled (AP_LOBBY_POLL_SECONDS <= 0)")
+            return
+        if not self.config.lobby_api_key:
+            log.warning(
+                "lobby watcher not started: no LOBBY_API_KEY (GET /api/rooms is admin-guarded)"
+            )
+            return
+        self.lobby_watcher.start()
 
     async def on_ready(self) -> None:
         log.info(
@@ -75,6 +96,7 @@ class EventHorizonBot(commands.Bot):
         log.info("removed from guild %s (%s)", guild.name, guild.id)
 
     async def close(self) -> None:
+        await self.lobby_watcher.stop()
         await self.supervisor.shutdown()
         await self.resolver.close()
         await self.lobby.close()
@@ -88,6 +110,7 @@ class EventHorizonBot(commands.Bot):
         self.guild_admin_ids = await self.store.get_all_guild_admin_ids()
         self.privileged_role_ids = await self.store.get_all_privileged_role_ids()
         self.allowed_channel_ids = await self.store.get_all_allowed_channel_ids()
+        self.watched_hashtags = await self.store.get_all_watched_hashtags()
 
     def is_super_admin(self, member: discord.abc.User) -> bool:
         """True for the (optional) global super-admins (AP_SUPER_ADMIN_IDS)."""
@@ -150,6 +173,35 @@ class EventHorizonBot(commands.Bot):
             return
         channels.discard(channel_id)
         await self.store.set_allowed_channel_ids(guild_id, channels)
+
+    async def add_watched_hashtag(self, guild_id: int, tag: str) -> None:
+        tags = self.watched_hashtags.setdefault(guild_id, set())
+        tags.add(tag)
+        await self.store.set_watched_hashtags(guild_id, tags)
+
+    async def remove_watched_hashtag(self, guild_id: int, tag: str) -> None:
+        tags = self.watched_hashtags.get(guild_id)
+        if not tags:
+            return
+        tags.discard(tag)
+        await self.store.set_watched_hashtags(guild_id, tags)
+
+    async def _on_lobby_event(self, event: WatchEvent) -> None:
+        """React to a room entering/leaving a guild's watched set.
+
+        Phase 2 will turn ``entered`` into a forum thread + role ping and ``left`` into a lifecycle
+        update. For now we log so the discovery loop is observable; the binding side isn't wired yet.
+        """
+        room_name = event.room.name if event.room else None
+        log.info(
+            "lobby watch [guild %s] %s: room %s (%s) — %s [matches %s]",
+            event.guild_id,
+            event.kind.upper(),
+            event.room_id,
+            room_name or "?",
+            event.reason,
+            ", ".join(f"#{t}" for t in sorted(event.matched)) or "—",
+        )
 
     async def add_guild_admin(self, guild_id: int, user_id: int) -> None:
         admins = self.guild_admin_ids.setdefault(guild_id, set())

@@ -51,6 +51,8 @@ async def test_per_guild_settings_isolation(store):
     await store.set_guild_admin_ids(100, {7})
     await store.set_allowed_channel_ids(100, {555})
     await store.set_allowed_channel_ids(200, {666, 777})
+    await store.set_watched_hashtags(100, {"mclabsync"})
+    await store.set_watched_hashtags(200, {"weekly", "async"})
     assert await store.get_privileged_role_ids(100) == {11, 22}
     assert await store.get_privileged_role_ids(200) == {33}
     assert await store.get_all_privileged_role_ids() == {100: {11, 22}, 200: {33}}
@@ -59,3 +61,7 @@ async def test_per_guild_settings_isolation(store):
     assert await store.get_allowed_channel_ids(100) == {555}
     assert await store.get_all_allowed_channel_ids() == {100: {555}, 200: {666, 777}}
     assert await store.get_all_guild_admin_ids() == {100: {7}}
+    # watched hashtags are string sets under their own prefix — separate from the id-sets above.
+    assert await store.get_watched_hashtags(100) == {"mclabsync"}
+    assert await store.get_all_watched_hashtags() == {100: {"mclabsync"}, 200: {"weekly", "async"}}
+    assert await store.get_watched_hashtags(300) is None

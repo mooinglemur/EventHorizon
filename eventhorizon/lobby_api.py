@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime
 
 import httpx
 
@@ -23,6 +24,26 @@ def _as_int(value: object) -> int | None:
         return int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
+
+
+def _parse_dt(value: object) -> datetime | None:
+    """Parse the lobby's NaiveDateTime (ISO 8601, UTC) into a naive datetime, or None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def normalize_hashtag(tag: str) -> str:
+    """Canonical form of a hashtag: no leading '#', lowercased, trimmed.
+
+    Matches how the lobby's ``/api/rooms`` endpoint normalizes tags extracted from a room's
+    description, so watched tags configured in Discord compare equal regardless of case or a
+    leading '#'. ``"#MCLabSync"`` and ``"mclabsync"`` both become ``"mclabsync"``.
+    """
+    return tag.strip().lstrip("#").strip().lower()
 
 
 @dataclass
@@ -60,8 +81,47 @@ class LobbyRoom:
         return None
 
 
+@dataclass
+class LobbyOpenRoom:
+    """A currently-open lobby room as returned by ``GET /api/rooms`` (the poll listing).
+
+    ``hashtags`` are parsed server-side from the room's description and normalized (no '#',
+    lowercased). Kept intentionally lean — no yamls; fetch ``get_room(id)`` for slot detail.
+    """
+
+    id: str
+    name: str | None
+    description: str | None
+    close_date: datetime | None
+    locked: bool
+    author_id: int | None
+    hashtags: frozenset[str]
+
+
 class LobbyApiError(RuntimeError):
     pass
+
+
+def _is_room(item: object) -> bool:
+    return isinstance(item, dict) and bool(item.get("id"))
+
+
+def _parse_open_room(item: dict) -> LobbyOpenRoom:
+    """Build a LobbyOpenRoom from one ``/api/rooms`` entry (re-normalizing hashtags defensively)."""
+    tags = {
+        normalize_hashtag(h)
+        for h in item.get("hashtags", [])
+        if isinstance(h, str) and normalize_hashtag(h)
+    }
+    return LobbyOpenRoom(
+        id=str(item["id"]),
+        name=item.get("name"),
+        description=item.get("description"),
+        close_date=_parse_dt(item.get("close_date")),
+        locked=bool(item.get("locked", False)),
+        author_id=_as_int(item.get("author_id")),
+        hashtags=frozenset(tags),
+    )
 
 
 class LobbyClient:
@@ -103,6 +163,28 @@ class LobbyClient:
             author_id=_as_int(data.get("author_id")),
             yamls=yamls,
         )
+
+    async def list_open_rooms(self) -> list[LobbyOpenRoom]:
+        """List currently-open lobby rooms (admin-guarded ``GET /api/rooms``).
+
+        Requires the admin API key: without it the lobby redirects to login (HTTP 303) rather than
+        returning JSON, so any non-200 is treated as an error. Redirects are NOT followed (httpx
+        default), so a missing/bad key surfaces here instead of silently fetching an HTML page.
+        """
+        try:
+            resp = await self._http.get("/api/rooms")
+        except httpx.HTTPError as exc:
+            raise LobbyApiError(f"lobby GET /api/rooms failed: {exc}") from exc
+        if resp.status_code != 200:
+            raise LobbyApiError(
+                f"lobby GET /api/rooms returned HTTP {resp.status_code} "
+                "(check LOBBY_API_KEY / admin access)"
+            )
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise LobbyApiError("lobby GET /api/rooms returned a non-JSON body") from exc
+        return [_parse_open_room(item) for item in data.get("rooms", []) if _is_room(item)]
 
     # Hook for a future lobby endpoint that could deliver the server password directly.
     # Not implemented server-side yet; see the Phase 1 "password provisioning gap".

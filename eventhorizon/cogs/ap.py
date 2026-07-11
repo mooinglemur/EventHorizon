@@ -17,7 +17,7 @@ from ..archipelago import feed
 from ..archipelago.resolver import extract_room_key
 from ..archipelago.supervisor import NotLiveError
 from ..db import Binding, Source, Status
-from ..lobby_api import LobbyApiError
+from ..lobby_api import LobbyApiError, normalize_hashtag
 
 log = logging.getLogger(__name__)
 
@@ -130,6 +130,13 @@ class APCog(commands.Cog):
     access = APGroup(
         name="access",
         description="Manage who may use /ap and in which channels (admins only)",
+        parent=ap,
+    )
+    # Lobby hashtag watch config, per guild. Also an APGroup so the `list` subcommand is gated to
+    # privileged users (immediate-parent interaction_check); add/remove additionally require admin.
+    watch = APGroup(
+        name="watch",
+        description="Watch ap-lobby hashtags to auto-track rooms (admins only)",
         parent=ap,
     )
 
@@ -582,6 +589,54 @@ class APCog(commands.Cog):
         lines = "\n".join(f"<#{cid}>" for cid in ids)
         await interaction.response.send_message(
             "**Allowed channels (this server):**\n" + lines, ephemeral=True
+        )
+
+    # ================= Lobby hashtag watch (guild admins) =================
+
+    @watch.command(name="add", description="Watch a lobby hashtag to auto-track its rooms (admins only).")
+    @app_commands.describe(hashtag="Lobby hashtag to watch, e.g. #mclabsync (the # is optional)")
+    async def watch_add(self, interaction: discord.Interaction, hashtag: str) -> None:
+        if not await self._require_guild_admin(interaction):
+            return
+        tag = normalize_hashtag(hashtag)
+        if not tag:
+            await interaction.response.send_message(
+                "Give a hashtag, e.g. `#mclabsync`.", ephemeral=True
+            )
+            return
+        await self.bot.add_watched_hashtag(interaction.guild_id, tag)
+        await interaction.response.send_message(
+            f"Now watching `#{tag}`. Open lobby rooms tagged `#{tag}` will be tracked "
+            "(checked about once a minute).",
+            ephemeral=True,
+        )
+
+    @watch.command(name="remove", description="Stop watching a lobby hashtag (admins only).")
+    @app_commands.describe(hashtag="Lobby hashtag to stop watching (the # is optional)")
+    async def watch_remove(self, interaction: discord.Interaction, hashtag: str) -> None:
+        if not await self._require_guild_admin(interaction):
+            return
+        tag = normalize_hashtag(hashtag)
+        await self.bot.remove_watched_hashtag(interaction.guild_id, tag)
+        await interaction.response.send_message(
+            f"No longer watching `#{tag}`.", ephemeral=True
+        )
+
+    @watch.command(name="list", description="List the lobby hashtags this server watches.")
+    async def watch_list(self, interaction: discord.Interaction) -> None:
+        if interaction.guild_id is None:
+            await interaction.response.send_message("Run this in a server.", ephemeral=True)
+            return
+        tags = sorted(self.bot.watched_hashtags.get(interaction.guild_id, set()))
+        if not tags:
+            await interaction.response.send_message(
+                "**Watched hashtags (this server):** (none — add one with `/ap watch add`).",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_message(
+            "**Watched hashtags (this server):** " + ", ".join(f"`#{t}`" for t in tags),
+            ephemeral=True,
         )
 
     # ================= Admin action commands =================

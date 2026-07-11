@@ -32,6 +32,16 @@ def _csv_ints(raw: str | None) -> frozenset[int]:
     return frozenset(out)
 
 
+def _int_env(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be an integer, got {raw!r}") from exc
+
+
 class ConfigError(RuntimeError):
     """Raised when required configuration is missing or malformed."""
 
@@ -44,6 +54,7 @@ class Config:
 
     lobby_api_base: str
     lobby_api_key: str | None
+    lobby_poll_seconds: int  # how often to poll the lobby for open rooms; 0 disables the watcher
 
     fernet_key: str
 
@@ -83,6 +94,7 @@ class Config:
                 "LOBBY_API_BASE", "https://ap-lobby.ionium.us"
             ).rstrip("/"),
             lobby_api_key=(os.environ.get("LOBBY_API_KEY") or "").strip() or None,
+            lobby_poll_seconds=_int_env("AP_LOBBY_POLL_SECONDS", 60),
             fernet_key=fernet_key,
             data_dir=str(data_dir),
             database_url=database_url,
