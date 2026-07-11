@@ -65,3 +65,33 @@ async def test_per_guild_settings_isolation(store):
     assert await store.get_watched_hashtags(100) == {"mclabsync"}
     assert await store.get_all_watched_hashtags() == {100: {"mclabsync"}, 200: {"weekly", "async"}}
     assert await store.get_watched_hashtags(300) is None
+
+
+async def test_lobby_target_roundtrip(store):
+    assert await store.get_all_lobby_targets() == {}
+    await store.set_lobby_target(100, channel_id=555, ping_role_id=999)
+    await store.set_lobby_target(200, channel_id=666, ping_role_id=None)
+    targets = await store.get_all_lobby_targets()
+    assert targets[100].channel_id == 555 and targets[100].ping_role_id == 999
+    assert targets[200].channel_id == 666 and targets[200].ping_role_id is None
+
+
+async def test_auto_thread_linkage_and_reverse_lookup(store):
+    await store.upsert(Binding(
+        thread_id=1, guild_id=100, source=Source.LOBBY, lobby_room_id="uuid-a",
+        auto_created=True, managed_message_id=888, close_at=1783832340,
+    ))
+    # same room UUID in a different guild is a distinct thread (per-guild uniqueness).
+    await store.upsert(Binding(
+        thread_id=2, guild_id=200, source=Source.LOBBY, lobby_room_id="uuid-a",
+    ))
+    got = await store.get_by_lobby_room(100, "uuid-a")
+    assert got.thread_id == 1 and got.auto_created is True
+    assert got.managed_message_id == 888 and got.close_at == 1783832340
+    assert (await store.get_by_lobby_room(200, "uuid-a")).thread_id == 2
+    assert await store.get_by_lobby_room(100, "uuid-missing") is None
+
+    # lifecycle setter updates the maintained post + close time in place.
+    await store.set_managed_post(1, message_id=888, close_at=None)
+    refreshed = await store.get_by_lobby_room(100, "uuid-a")
+    assert refreshed.close_at is None and refreshed.managed_message_id == 888

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 
 import httpx
 
@@ -26,14 +26,25 @@ def _as_int(value: object) -> int | None:
         return None
 
 
-def _parse_dt(value: object) -> datetime | None:
-    """Parse the lobby's NaiveDateTime (ISO 8601, UTC) into a naive datetime, or None."""
-    if not isinstance(value, str):
+def _coerce_epoch(value: object) -> int | None:
+    """Normalize a room's ``close_date`` to a Unix timestamp (seconds, UTC), or None.
+
+    The lobby's ``/api/rooms`` returns ``close_date`` as an integer epoch (``time_t``). We also
+    accept a naive ISO 8601 string (the pre-amendment format, treated as UTC) so the bot works
+    regardless of which side deploys first — see HANDOFF in the lobby repo.
+    """
+    if isinstance(value, bool):  # bool is an int subclass — reject it explicitly
         return None
-    try:
-        return datetime.fromisoformat(value)
-    except ValueError:
-        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(
+                datetime.fromisoformat(value).replace(tzinfo=timezone.utc).timestamp()
+            )
+        except ValueError:
+            return None
+    return None
 
 
 def normalize_hashtag(tag: str) -> str:
@@ -92,7 +103,7 @@ class LobbyOpenRoom:
     id: str
     name: str | None
     description: str | None
-    close_date: datetime | None
+    close_date: int | None  # Unix epoch seconds (UTC), or None
     locked: bool
     author_id: int | None
     hashtags: frozenset[str]
@@ -117,7 +128,7 @@ def _parse_open_room(item: dict) -> LobbyOpenRoom:
         id=str(item["id"]),
         name=item.get("name"),
         description=item.get("description"),
-        close_date=_parse_dt(item.get("close_date")),
+        close_date=_coerce_epoch(item.get("close_date")),
         locked=bool(item.get("locked", False)),
         author_id=_as_int(item.get("author_id")),
         hashtags=frozenset(tags),

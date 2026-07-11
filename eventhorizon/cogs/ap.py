@@ -420,6 +420,19 @@ class APCog(commands.Cog):
     async def _save_and_start(
         self, interaction: discord.Interaction, binding: Binding, *, note: str
     ) -> None:
+        # One thread per lobby room per guild (DB enforces UNIQUE(guild_id, lobby_room_id)); catch a
+        # collision here with a helpful message instead of letting the insert error out.
+        if binding.lobby_room_id:
+            other = await self.bot.store.get_by_lobby_room(
+                binding.guild_id, binding.lobby_room_id
+            )
+            if other is not None and other.thread_id != binding.thread_id:
+                await interaction.response.send_message(
+                    f"That lobby room is already bound to <#{other.thread_id}>. "
+                    "Unbind it there first (`/ap unbind`).",
+                    ephemeral=True,
+                )
+                return
         # Preserve already-stored secrets/slot across a rebind of the same thread.
         existing = await self.bot.store.get(binding.thread_id)
         if existing and existing.server_password_enc and not binding.server_password_enc:
@@ -605,11 +618,15 @@ class APCog(commands.Cog):
             )
             return
         await self.bot.add_watched_hashtag(interaction.guild_id, tag)
-        await interaction.response.send_message(
-            f"Now watching `#{tag}`. Open lobby rooms tagged `#{tag}` will be tracked "
-            "(checked about once a minute).",
-            ephemeral=True,
-        )
+        target = self.bot.lobby_targets.get(interaction.guild_id)
+        if target and target.channel_id:
+            note = (
+                f" Open lobby rooms tagged `#{tag}` will be tracked in <#{target.channel_id}> "
+                "(checked about once a minute)."
+            )
+        else:
+            note = " Set a target channel with `/ap watch channel` to start tracking."
+        await interaction.response.send_message(f"Now watching `#{tag}`.{note}", ephemeral=True)
 
     @watch.command(name="remove", description="Stop watching a lobby hashtag (admins only).")
     @app_commands.describe(hashtag="Lobby hashtag to stop watching (the # is optional)")
@@ -622,20 +639,65 @@ class APCog(commands.Cog):
             f"No longer watching `#{tag}`.", ephemeral=True
         )
 
-    @watch.command(name="list", description="List the lobby hashtags this server watches.")
+    @watch.command(
+        name="channel",
+        description="Set where auto-tracked lobby threads are created (forum or text) (admins only).",
+    )
+    @app_commands.describe(channel="Forum or text channel to open auto-threads in")
+    async def watch_channel(
+        self,
+        interaction: discord.Interaction,
+        channel: discord.ForumChannel | discord.TextChannel,
+    ) -> None:
+        if not await self._require_guild_admin(interaction):
+            return
+        await self.bot.set_lobby_channel(interaction.guild_id, channel.id)
+        await interaction.response.send_message(
+            f"Auto-tracked lobby threads will be created in {channel.mention}. "
+            "Watching becomes active once at least one hashtag is set (`/ap watch add`).",
+            ephemeral=True,
+        )
+
+    @watch.command(
+        name="ping",
+        description="Set (or clear) the role pinged when an auto-thread opens (admins only).",
+    )
+    @app_commands.describe(role="Role to ping on new tracked rooms; omit to stop pinging")
+    async def watch_ping(
+        self, interaction: discord.Interaction, role: discord.Role | None = None
+    ) -> None:
+        if not await self._require_guild_admin(interaction):
+            return
+        await self.bot.set_lobby_ping_role(interaction.guild_id, role.id if role else None)
+        msg = (
+            f"New tracked-room threads will ping {role.mention}."
+            if role
+            else "New tracked-room threads won't ping a role."
+        )
+        await interaction.response.send_message(msg, ephemeral=True)
+
+    @watch.command(name="list", description="Show this server's lobby-watch config (tags, channel, ping).")
     async def watch_list(self, interaction: discord.Interaction) -> None:
         if interaction.guild_id is None:
             await interaction.response.send_message("Run this in a server.", ephemeral=True)
             return
         tags = sorted(self.bot.watched_hashtags.get(interaction.guild_id, set()))
-        if not tags:
-            await interaction.response.send_message(
-                "**Watched hashtags (this server):** (none — add one with `/ap watch add`).",
-                ephemeral=True,
-            )
-            return
+        target = self.bot.lobby_targets.get(interaction.guild_id)
+        channel = f"<#{target.channel_id}>" if target and target.channel_id else "— (not set)"
+        ping = f"<@&{target.ping_role_id}>" if target and target.ping_role_id else "— (none)"
+        tag_line = ", ".join(f"`#{t}`" for t in tags) if tags else "— (none)"
+        active = bool(tags) and bool(target and target.channel_id)
+        status = (
+            "✅ **active** — polling for these tags."
+            if active
+            else "⏸️ **inactive** — set at least one hashtag *and* a channel to activate."
+        )
         await interaction.response.send_message(
-            "**Watched hashtags (this server):** " + ", ".join(f"`#{t}`" for t in tags),
+            f"**Lobby watch (this server)**\n"
+            f"Hashtags: {tag_line}\n"
+            f"Target channel: {channel}\n"
+            f"Ping role: {ping}\n"
+            f"{status}",
             ephemeral=True,
         )
 

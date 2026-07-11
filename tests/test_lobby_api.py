@@ -73,7 +73,18 @@ async def test_list_open_rooms_parses_and_normalizes():
     room = rooms[0]
     assert room.id == "u1" and room.author_id == 42 and room.locked is False
     assert room.hashtags == frozenset({"mclabsync"})  # re-normalized defensively
-    assert room.close_date is not None and room.close_date.year == 2026
+    # ISO string tolerated and coerced to epoch (2026-07-12T04:59:00 UTC).
+    assert room.close_date == 1783832340
+
+
+async def test_close_date_accepts_epoch_int_and_ignores_bad():
+    from eventhorizon.lobby_api import _coerce_epoch
+
+    assert _coerce_epoch(1783832340) == 1783832340
+    assert _coerce_epoch("2026-07-12T04:59:00") == 1783832340
+    assert _coerce_epoch(None) is None
+    assert _coerce_epoch("not-a-date") is None
+    assert _coerce_epoch(True) is None  # bool is not a timestamp
 
 
 async def test_list_open_rooms_rejects_non_200():

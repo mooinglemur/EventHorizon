@@ -19,10 +19,21 @@ log = logging.getLogger(__name__)
 #                                      /ap access channel_add; empty/unset -> allowed in any thread)
 #   watched_hashtags:<guild_id>     -> lobby hashtags (strings) this guild watches for auto-tracking
 #                                      (via /ap watch add; empty/unset -> watches nothing)
+#   lobby_target:<guild_id>         -> JSON {channel_id, ping_role_id}: where the watcher opens
+#                                      auto-threads and which role (if any) it pings
 _PRIVILEGED_ROLES_PREFIX = "privileged_role_ids:"
 _GUILD_ADMINS_PREFIX = "guild_admins:"
 _ALLOWED_CHANNELS_PREFIX = "allowed_channel_ids:"
 _WATCHED_HASHTAGS_PREFIX = "watched_hashtags:"
+_LOBBY_TARGET_PREFIX = "lobby_target:"
+
+
+@dataclass(frozen=True)
+class LobbyTarget:
+    """Per-guild destination for watcher auto-threads: the channel and an optional ping role."""
+
+    channel_id: int | None = None
+    ping_role_id: int | None = None
 
 
 class Source(str, enum.Enum):
@@ -58,6 +69,13 @@ class Binding:
     feed_mode: str = "off"  # what room activity to relay into the thread ("off" by default)
     closed: bool = False  # admin-closed: keep the binding but stop connecting until reopened
     status: Status = Status.PENDING
+    # Phase 2 auto-thread bookkeeping. ``auto_created`` marks a thread the lobby watcher opened (and
+    # therefore may maintain the title/lifecycle post on). ``managed_message_id`` is the bot's
+    # top-of-thread post it re-edits on lifecycle changes. ``close_at`` is the last-seen lobby
+    # close time (Unix epoch seconds) used to detect closing-time changes and shown in the post.
+    auto_created: bool = False
+    managed_message_id: int | None = None
+    close_at: int | None = None
 
     @classmethod
     def from_row(cls, row: asyncpg.Record) -> "Binding":
@@ -75,6 +93,9 @@ class Binding:
             feed_mode=row["feed_mode"],
             closed=row["closed"],
             status=Status(row["status"]),
+            auto_created=row["auto_created"],
+            managed_message_id=row["managed_message_id"],
+            close_at=row["close_at"],
         )
 
 
@@ -93,9 +114,18 @@ CREATE TABLE IF NOT EXISTS thread_bindings (
     feed_mode            TEXT NOT NULL DEFAULT 'off',
     closed               BOOLEAN NOT NULL DEFAULT FALSE,
     status               TEXT NOT NULL DEFAULT 'pending',
+    auto_created         BOOLEAN NOT NULL DEFAULT FALSE,
+    managed_message_id   BIGINT,
+    close_at             BIGINT,
     created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- At most one thread per (guild, lobby room) so the watcher's auto-thread flow can't double-create.
+-- Partial: only rows that actually carry a lobby UUID are constrained.
+CREATE UNIQUE INDEX IF NOT EXISTS thread_bindings_guild_lobby_room
+    ON thread_bindings (guild_id, lobby_room_id)
+    WHERE lobby_room_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
@@ -130,12 +160,19 @@ class BindingStore:
     async def _migrate(self) -> None:
         """Apply additive schema migrations for databases created by an older schema.
 
-        Fresh databases already get the full current schema from ``_SCHEMA``, so there are no
-        migrations to run yet. As the schema evolves, add steps here, e.g.:
-
-            await self._add_column_if_missing("thread_bindings", "new_col", "TEXT")
+        Fresh databases already get the full current schema from ``_SCHEMA``; these steps only
+        matter for databases created by an older schema.
         """
-        # (no migrations needed yet)
+        # Phase 2 auto-thread bookkeeping (added after the initial release).
+        await self._add_column_if_missing(
+            "thread_bindings", "auto_created", "BOOLEAN NOT NULL DEFAULT FALSE"
+        )
+        await self._add_column_if_missing("thread_bindings", "managed_message_id", "BIGINT")
+        await self._add_column_if_missing("thread_bindings", "close_at", "BIGINT")
+        await self._db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS thread_bindings_guild_lobby_room "
+            "ON thread_bindings (guild_id, lobby_room_id) WHERE lobby_room_id IS NOT NULL"
+        )
 
     async def _add_column_if_missing(self, table: str, column: str, decl: str) -> None:
         """Idempotently add a column (for additive migrations).
@@ -162,8 +199,8 @@ class BindingStore:
             INSERT INTO thread_bindings
                 (thread_id, guild_id, source, lobby_room_id, room_url, slot_name,
                  host, port, server_password_enc, connect_password_enc, feed_mode, closed,
-                 status, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, now())
+                 status, auto_created, managed_message_id, close_at, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, now())
             ON CONFLICT (thread_id) DO UPDATE SET
                 guild_id             = EXCLUDED.guild_id,
                 source               = EXCLUDED.source,
@@ -177,6 +214,9 @@ class BindingStore:
                 feed_mode            = EXCLUDED.feed_mode,
                 closed               = EXCLUDED.closed,
                 status               = EXCLUDED.status,
+                auto_created         = EXCLUDED.auto_created,
+                managed_message_id   = EXCLUDED.managed_message_id,
+                close_at             = EXCLUDED.close_at,
                 updated_at           = now()
             """,
             binding.thread_id,
@@ -192,6 +232,9 @@ class BindingStore:
             binding.feed_mode,
             binding.closed,
             binding.status.value,
+            binding.auto_created,
+            binding.managed_message_id,
+            binding.close_at,
         )
 
     async def get(self, thread_id: int) -> Binding | None:
@@ -200,9 +243,27 @@ class BindingStore:
         )
         return Binding.from_row(row) if row else None
 
+    async def get_by_lobby_room(self, guild_id: int, lobby_room_id: str) -> Binding | None:
+        """Reverse lookup: the thread bound to a lobby room UUID in a guild (auto-thread dedupe)."""
+        row = await self._db.fetchrow(
+            "SELECT * FROM thread_bindings WHERE guild_id = $1 AND lobby_room_id = $2",
+            guild_id, lobby_room_id,
+        )
+        return Binding.from_row(row) if row else None
+
     async def all(self) -> list[Binding]:
         rows = await self._db.fetch("SELECT * FROM thread_bindings")
         return [Binding.from_row(r) for r in rows]
+
+    async def set_managed_post(
+        self, thread_id: int, message_id: int | None, close_at: int | None
+    ) -> None:
+        """Record the bot's maintained top-of-thread post and the close time it currently shows."""
+        await self._db.execute(
+            "UPDATE thread_bindings SET managed_message_id = $1, close_at = $2, updated_at = now() "
+            "WHERE thread_id = $3",
+            message_id, close_at, thread_id,
+        )
 
     async def delete(self, thread_id: int) -> bool:
         row = await self._db.fetchrow(
@@ -352,6 +413,29 @@ class BindingStore:
 
     async def get_all_watched_hashtags(self) -> dict[int, set[str]]:
         return await self._get_all_guild_str_sets(_WATCHED_HASHTAGS_PREFIX)
+
+    # -- per-guild lobby auto-thread target (scalar config: channel + optional ping role) -----
+
+    async def set_lobby_target(
+        self, guild_id: int, channel_id: int | None, ping_role_id: int | None
+    ) -> None:
+        await self.set_setting(
+            f"{_LOBBY_TARGET_PREFIX}{guild_id}",
+            json.dumps({"channel_id": channel_id, "ping_role_id": ping_role_id}),
+        )
+
+    async def get_all_lobby_targets(self) -> dict[int, LobbyTarget]:
+        rows = await self._db.fetch(
+            "SELECT key, value FROM settings WHERE key LIKE $1", _LOBBY_TARGET_PREFIX + "%"
+        )
+        out: dict[int, LobbyTarget] = {}
+        for row in rows:
+            data = json.loads(row["value"])
+            gid = int(row["key"][len(_LOBBY_TARGET_PREFIX):])
+            out[gid] = LobbyTarget(
+                channel_id=data.get("channel_id"), ping_role_id=data.get("ping_role_id")
+            )
+        return out
 
 
 def with_updates(binding: Binding, **changes) -> Binding:

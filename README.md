@@ -104,12 +104,20 @@ Access control (admins only, under the `/ap access` subgroup): `/ap access admin
 `/ap access revoke`, `/ap access roles` manage which roles may use `/ap`; `/ap access channel_add`,
 `/ap access channel_remove`, `/ap access channels` control which channels `/ap` works in.
 
-Lobby hashtag watch (admins only, under the `/ap watch` subgroup): `/ap watch add #tag`,
-`/ap watch remove #tag`, `/ap watch list` configure which ap-lobby hashtags this server tracks. The
-bot polls the lobby (`GET /api/rooms`, ~once a minute) for open rooms and detects, per server, rooms
-that **gain or lose** a watched hashtag — logged today; auto-thread creation/ping is the next step
-(see **Status**). Needs `LOBBY_API_KEY` (the listing endpoint is admin-guarded); tune the cadence
-with `AP_LOBBY_POLL_SECONDS` (0 disables).
+Lobby hashtag watch (admins only, under the `/ap watch` subgroup): `/ap watch add #tag` /
+`/ap watch remove #tag` set which ap-lobby hashtags this server tracks; `/ap watch channel #channel`
+sets where auto-threads are opened (forum **or** text); `/ap watch ping @role` sets an optional role
+to ping on new rooms (omit the role to clear); `/ap watch list` shows the whole config and whether
+it's active. Watching activates only once **both** a hashtag and a target channel are set.
+
+Once active, the bot polls the lobby (`GET /api/rooms`, ~once a minute) for open rooms and, per
+server, **opens a thread** for each room carrying a watched hashtag (titled from the room name, once)
+with a bot-maintained **top-of-thread post** showing the closing time. It **re-edits that post** when
+the closing time changes and marks it closed when the room closes or drops the tag. Threads are keyed
+to the lobby room UUID (`UNIQUE(guild_id, lobby_room_id)`), so a restart or re-poll never
+double-creates. Needs `LOBBY_API_KEY` (the listing endpoint is admin-guarded); tune the cadence with
+`AP_LOBBY_POLL_SECONDS` (0 disables). Pinging a role needs **Mention Everyone** (in the permissive
+perm set); creating threads needs **Create Public Threads** + **Send Messages in Threads**.
 
 **Channel scoping:** the bot works in **any** kind of thread — forum posts *and* threads inside a
 text/announcement channel. By default `/ap` is allowed in any thread. Once an admin adds one or more
@@ -194,11 +202,12 @@ every push and PR, with a Postgres service container providing `DATABASE_URL`.
 ## Status
 
 Phase 1 (per-thread binding + admin control) is implemented here. Phase 2 (hashtag-driven
-auto-thread creation + role ping) is in progress: the **discovery half** is done — the lobby exposes
-an admin-guarded `GET /api/rooms` listing (open rooms + hashtags parsed from each room's
-description), and the bot polls it (`/ap watch`, `AP_LOBBY_POLL_SECONDS`) to detect per-server rooms
-that gain or lose a watched hashtag. What remains is the **action half**: turning an `entered` event
-into a forum thread + role ping and a `left` event into a lifecycle update.
+auto-thread creation + role ping) is now largely built: the lobby exposes an admin-guarded
+`GET /api/rooms` listing (open rooms + hashtags parsed from each room's description; `close_date` as
+a Unix timestamp), and the bot polls it (`/ap watch`, `AP_LOBBY_POLL_SECONDS`) to **open, ping, and
+lifecycle-maintain** a thread per watched room (see the `/ap watch` notes above). Still to come: the
+graceful-degradation connection flow (auto-binding the room's slot so the bot participates without a
+privileged user) and organizer-level permissions over a room's binding.
 
 ## Permissive Discord bot permissions
 

@@ -11,8 +11,8 @@ from .archipelago.resolver import Resolver
 from .archipelago.supervisor import Supervisor
 from .config import Config
 from .crypto import SecretBox
-from .db import BindingStore
-from .lobby_api import LobbyClient
+from .db import Binding, BindingStore, LobbyTarget, Source, Status
+from .lobby_api import LobbyClient, LobbyOpenRoom
 from .lobby_watcher import LobbyWatcher, WatchEvent
 
 log = logging.getLogger(__name__)
@@ -33,6 +33,7 @@ class EventHorizonBot(commands.Bot):
         self.allowed_channel_ids: dict[int, set[int]] = {}   # forum channels /ap may operate in
         #                                                      (empty for a guild == any thread)
         self.watched_hashtags: dict[int, set[str]] = {}      # lobby hashtags each guild auto-tracks
+        self.lobby_targets: dict[int, LobbyTarget] = {}      # where auto-threads go + optional ping role
         self.lobby = LobbyClient(config.lobby_api_base, config.lobby_api_key)
         self.resolver = Resolver(self.lobby, self.secrets)
         self.supervisor = Supervisor(
@@ -42,7 +43,7 @@ class EventHorizonBot(commands.Bot):
         )
         self.lobby_watcher = LobbyWatcher(
             lobby=self.lobby,
-            watched_provider=lambda: self.watched_hashtags,
+            watched_provider=self._active_watched_hashtags,
             on_event=self._on_lobby_event,
             interval=config.lobby_poll_seconds,
         )
@@ -111,6 +112,7 @@ class EventHorizonBot(commands.Bot):
         self.privileged_role_ids = await self.store.get_all_privileged_role_ids()
         self.allowed_channel_ids = await self.store.get_all_allowed_channel_ids()
         self.watched_hashtags = await self.store.get_all_watched_hashtags()
+        self.lobby_targets = await self.store.get_all_lobby_targets()
 
     def is_super_admin(self, member: discord.abc.User) -> bool:
         """True for the (optional) global super-admins (AP_SUPER_ADMIN_IDS)."""
@@ -186,22 +188,164 @@ class EventHorizonBot(commands.Bot):
         tags.discard(tag)
         await self.store.set_watched_hashtags(guild_id, tags)
 
-    async def _on_lobby_event(self, event: WatchEvent) -> None:
-        """React to a room entering/leaving a guild's watched set.
+    def _active_watched_hashtags(self) -> dict[int, set[str]]:
+        """Guilds the watcher should track: those watching ≥1 tag *and* with a target channel set.
 
-        Phase 2 will turn ``entered`` into a forum thread + role ping and ``left`` into a lifecycle
-        update. For now we log so the discovery loop is observable; the binding side isn't wired yet.
+        Gating on a configured channel means completing the config (adding the channel) makes the
+        guild appear here, so the very next poll emits ``entered`` for every currently-matching room
+        — a natural reconcile. Guilds mid-setup produce no half-built threads.
         """
-        room_name = event.room.name if event.room else None
-        log.info(
-            "lobby watch [guild %s] %s: room %s (%s) — %s [matches %s]",
-            event.guild_id,
-            event.kind.upper(),
-            event.room_id,
-            room_name or "?",
-            event.reason,
-            ", ".join(f"#{t}" for t in sorted(event.matched)) or "—",
+        active: dict[int, set[str]] = {}
+        for guild_id, tags in self.watched_hashtags.items():
+            if not tags:
+                continue
+            target = self.lobby_targets.get(guild_id)
+            if target is None or target.channel_id is None:
+                continue
+            active[guild_id] = tags
+        return active
+
+    async def set_lobby_channel(self, guild_id: int, channel_id: int | None) -> None:
+        current = self.lobby_targets.get(guild_id) or LobbyTarget()
+        await self._set_lobby_target(guild_id, channel_id, current.ping_role_id)
+
+    async def set_lobby_ping_role(self, guild_id: int, role_id: int | None) -> None:
+        current = self.lobby_targets.get(guild_id) or LobbyTarget()
+        await self._set_lobby_target(guild_id, current.channel_id, role_id)
+
+    async def _set_lobby_target(
+        self, guild_id: int, channel_id: int | None, ping_role_id: int | None
+    ) -> None:
+        await self.store.set_lobby_target(guild_id, channel_id, ping_role_id)
+        self.lobby_targets[guild_id] = LobbyTarget(
+            channel_id=channel_id, ping_role_id=ping_role_id
         )
+
+    async def _on_lobby_event(self, event: WatchEvent) -> None:
+        """Turn a watcher event into a forum/text thread and its maintained top-of-thread post.
+
+        ``entered`` opens (or, after a restart, re-adopts) the thread and pings once; ``updated``
+        re-renders the post (closing-time/locked change); ``left`` marks the post closed — unless the
+        drop is merely a config change (guild stopped watching), which leaves the thread untouched.
+        """
+        room = event.room
+        if room is None:
+            return
+        log.info(
+            "lobby watch [guild %s] %s: room %s (%s) — %s",
+            event.guild_id, event.kind.upper(), event.room_id, room.name or "?", event.reason,
+        )
+        if event.kind == "entered":
+            await self._open_or_adopt_lobby_thread(event, room)
+        elif event.kind == "updated":
+            await self._refresh_lobby_post(event, room, closed=False)
+        elif event.kind == "left":
+            if event.reason == "no longer watched":
+                return  # config change, not a room lifecycle change — leave the creator's thread alone
+            await self._refresh_lobby_post(event, room, closed=True)
+
+    async def _open_or_adopt_lobby_thread(self, event: WatchEvent, room: LobbyOpenRoom) -> None:
+        existing = await self.store.get_by_lobby_room(event.guild_id, event.room_id)
+        if existing is not None:
+            # Already have a thread (e.g. a post-restart re-emit) — refresh its post instead of
+            # opening a duplicate. The UNIQUE(guild_id, lobby_room_id) index also backstops this.
+            await self._refresh_lobby_post(event, room, closed=False, binding=existing)
+            return
+        target = self.lobby_targets.get(event.guild_id)
+        if target is None or target.channel_id is None:
+            return  # gating should prevent this, but never create without a destination
+        channel = self.get_channel(target.channel_id) or await self._safe_fetch_channel(
+            target.channel_id
+        )
+        if not isinstance(channel, (discord.ForumChannel, discord.TextChannel)):
+            log.warning(
+                "lobby watch [guild %s]: target channel %s missing or not a forum/text channel",
+                event.guild_id, target.channel_id,
+            )
+            return
+        role = (
+            channel.guild.get_role(target.ping_role_id) if target.ping_role_id else None
+        )
+        thread_id, message_id = await self._create_lobby_thread(channel, room, role)
+        if thread_id is None:
+            return
+        await self.store.upsert(
+            Binding(
+                thread_id=thread_id,
+                guild_id=event.guild_id,
+                source=Source.LOBBY,
+                lobby_room_id=event.room_id,
+                status=Status.PENDING,
+                auto_created=True,
+                managed_message_id=message_id,
+                close_at=room.close_date,
+            )
+        )
+        log.info(
+            "lobby watch [guild %s]: opened thread %s for room %s",
+            event.guild_id, thread_id, event.room_id,
+        )
+
+    async def _create_lobby_thread(
+        self,
+        channel: "discord.ForumChannel | discord.TextChannel",
+        room: LobbyOpenRoom,
+        role: discord.Role | None,
+    ) -> tuple[int | None, int | None]:
+        """Open the thread + starter post. Returns (thread_id, managed_message_id) or (None, None)."""
+        title = (room.name or "Archipelago lobby room")[:100]
+        body = render_lobby_post(room, closed=False)
+        content = f"{role.mention}\n{body}" if role else body
+        allowed = (
+            discord.AllowedMentions(roles=[role]) if role else discord.AllowedMentions.none()
+        )
+        try:
+            if isinstance(channel, discord.ForumChannel):
+                created = await channel.create_thread(
+                    name=title, content=content, allowed_mentions=allowed
+                )
+                return created.thread.id, created.message.id
+            thread = await channel.create_thread(
+                name=title, type=discord.ChannelType.public_thread
+            )
+            message = await thread.send(content, allowed_mentions=allowed)
+            return thread.id, message.id
+        except discord.HTTPException as exc:
+            log.warning("lobby watch: failed to open thread in channel %s: %s", channel.id, exc)
+            return None, None
+
+    async def _refresh_lobby_post(
+        self,
+        event: WatchEvent,
+        room: LobbyOpenRoom,
+        *,
+        closed: bool,
+        binding: Binding | None = None,
+    ) -> None:
+        if binding is None:
+            binding = await self.store.get_by_lobby_room(event.guild_id, event.room_id)
+        if binding is None or not binding.auto_created or binding.managed_message_id is None:
+            return  # only maintain posts in threads we opened
+        if await self._edit_managed_post(binding, render_lobby_post(room, closed=closed)):
+            await self.store.set_managed_post(
+                binding.thread_id,
+                binding.managed_message_id,
+                None if closed else room.close_date,
+            )
+
+    async def _edit_managed_post(self, binding: Binding, body: str) -> bool:
+        thread = self.get_channel(binding.thread_id) or await self._safe_fetch_channel(
+            binding.thread_id
+        )
+        if not isinstance(thread, discord.Thread):
+            return False
+        try:
+            message = await thread.fetch_message(binding.managed_message_id)
+            await message.edit(content=body, allowed_mentions=discord.AllowedMentions.none())
+            return True
+        except discord.HTTPException as exc:
+            log.warning("lobby watch: failed to edit post in thread %s: %s", binding.thread_id, exc)
+            return False
 
     async def add_guild_admin(self, guild_id: int, user_id: int) -> None:
         admins = self.guild_admin_ids.setdefault(guild_id, set())
@@ -276,3 +420,21 @@ class EventHorizonBot(commands.Bot):
 def _truncate(text: str, limit: int = 1900) -> str:
     text = text.strip()
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def render_lobby_post(room: LobbyOpenRoom, *, closed: bool) -> str:
+    """The bot's maintained top-of-thread post for a tracked lobby room.
+
+    Closing time uses Discord's ``<t:unix:…>`` timestamp markup so each viewer sees it localized —
+    which is exactly why the lobby API hands us ``close_date`` as an epoch integer.
+    """
+    name = room.name or "Archipelago lobby room"
+    lines = [f"🔒 **{name}** — this lobby has **closed**." if closed else f"📋 **{name}**"]
+    if room.hashtags:
+        lines.append("Tags: " + " ".join(f"`#{t}`" for t in sorted(room.hashtags)))
+    if room.close_date:
+        when = f"<t:{room.close_date}:R> — <t:{room.close_date}:F>"
+        lines.append(f"Closed {when}." if closed else f"Closes {when}.")
+    if room.locked and not closed:
+        lines.append("🔒 Submissions locked.")
+    return "\n".join(lines)

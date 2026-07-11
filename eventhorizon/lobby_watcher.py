@@ -35,15 +35,18 @@ EventSink = Callable[["WatchEvent"], Awaitable[None]]
 
 @dataclass(frozen=True)
 class WatchEvent:
-    """A room crossed a guild's watch threshold on this poll.
+    """A room changed relative to a guild's watch on this poll.
 
-    ``kind`` is ``"entered"`` (now matches ≥1 watched tag) or ``"left"`` (no longer does).
+    ``kind``:
+      - ``"entered"`` — now matches ≥1 watched tag (new room, gained a tag, or newly watched).
+      - ``"updated"`` — still matching, but a lifecycle field changed (close time or locked state).
+      - ``"left"``    — no longer matches (lost a tag, room closed, or guild stopped watching).
     ``room`` is the current room data, or the last-known data if it closed/vanished. ``matched`` is
     the watched tags involved. ``reason`` is a short human explanation for logging.
     """
 
     guild_id: int
-    kind: str  # "entered" | "left"
+    kind: str  # "entered" | "updated" | "left"
     room_id: str
     room: LobbyOpenRoom | None
     matched: frozenset[str]
@@ -52,6 +55,16 @@ class WatchEvent:
 
 def _fmt_tags(tags: frozenset[str]) -> str:
     return ", ".join(f"#{t}" for t in sorted(tags))
+
+
+def _lifecycle_change(prev: LobbyOpenRoom, curr: LobbyOpenRoom) -> str | None:
+    """Describe a lifecycle change worth re-rendering the thread post for, or None if unchanged."""
+    changes = []
+    if prev.close_date != curr.close_date:
+        changes.append("closing time")
+    if prev.locked != curr.locked:
+        changes.append("locked" if curr.locked else "unlocked")
+    return ", ".join(changes) if changes else None
 
 
 def diff_rooms(
@@ -98,6 +111,23 @@ def diff_rooms(
                     room=room,
                     matched=frozenset(room.hashtags & watched),
                     reason=reason,
+                )
+            )
+
+        for room_id in curr_ids & prev_ids:
+            prev = prev_rooms.get(room_id)
+            room = curr_rooms[room_id]
+            change = _lifecycle_change(prev, room) if prev else None
+            if change is None:
+                continue
+            events.append(
+                WatchEvent(
+                    guild_id=guild_id,
+                    kind="updated",
+                    room_id=room_id,
+                    room=room,
+                    matched=frozenset(room.hashtags & watched),
+                    reason=change,
                 )
             )
 

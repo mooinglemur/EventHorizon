@@ -2,13 +2,13 @@ from eventhorizon.lobby_api import LobbyOpenRoom
 from eventhorizon.lobby_watcher import LobbyWatcher, diff_rooms
 
 
-def _room(room_id, *tags, name="R"):
+def _room(room_id, *tags, name="R", close_date=None, locked=False):
     return LobbyOpenRoom(
         id=room_id,
         name=name,
         description=None,
-        close_date=None,
-        locked=False,
+        close_date=close_date,
+        locked=locked,
         author_id=None,
         hashtags=frozenset(tags),
     )
@@ -77,6 +77,27 @@ def test_guild_unwatches_everything_emits_left():
     events, matched = diff_rooms(prev, prev, {}, {100: {"a"}})
     assert matched == {}
     assert [(e.kind, e.reason) for e in events] == [("left", "no longer watched")]
+
+
+def test_closing_time_change_emits_updated():
+    prev = _by_id(_room("a", "mclabsync", close_date=100))
+    curr = _by_id(_room("a", "mclabsync", close_date=200))
+    events, matched = diff_rooms(prev, curr, {100: {"mclabsync"}}, {100: {"a"}})
+    assert matched == {100: {"a"}}  # still matching
+    assert [(e.kind, e.reason) for e in events] == [("updated", "closing time")]
+
+
+def test_locked_change_emits_updated():
+    prev = _by_id(_room("a", "mclabsync", locked=False))
+    curr = _by_id(_room("a", "mclabsync", locked=True))
+    events, _ = diff_rooms(prev, curr, {100: {"mclabsync"}}, {100: {"a"}})
+    assert [(e.kind, e.reason) for e in events] == [("updated", "locked")]
+
+
+def test_no_lifecycle_change_no_updated():
+    room = _room("a", "mclabsync", close_date=100)
+    events, _ = diff_rooms(_by_id(room), _by_id(room), {100: {"mclabsync"}}, {100: {"a"}})
+    assert events == []
 
 
 def test_no_watchers_no_events():
