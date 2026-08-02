@@ -3,7 +3,7 @@
 from cryptography.fernet import Fernet
 
 from eventhorizon.crypto import SecretBox
-from eventhorizon.db import Binding, Source, Status
+from eventhorizon.db import Binding, Source, Status, WatchRule
 
 
 async def test_crud_and_setters(store):
@@ -51,8 +51,6 @@ async def test_per_guild_settings_isolation(store):
     await store.set_guild_admin_ids(100, {7})
     await store.set_allowed_channel_ids(100, {555})
     await store.set_allowed_channel_ids(200, {666, 777})
-    await store.set_watched_hashtags(100, {"mclabsync"})
-    await store.set_watched_hashtags(200, {"weekly", "async"})
     assert await store.get_privileged_role_ids(100) == {11, 22}
     assert await store.get_privileged_role_ids(200) == {33}
     assert await store.get_all_privileged_role_ids() == {100: {11, 22}, 200: {33}}
@@ -61,19 +59,44 @@ async def test_per_guild_settings_isolation(store):
     assert await store.get_allowed_channel_ids(100) == {555}
     assert await store.get_all_allowed_channel_ids() == {100: {555}, 200: {666, 777}}
     assert await store.get_all_guild_admin_ids() == {100: {7}}
-    # watched hashtags are string sets under their own prefix — separate from the id-sets above.
-    assert await store.get_watched_hashtags(100) == {"mclabsync"}
-    assert await store.get_all_watched_hashtags() == {100: {"mclabsync"}, 200: {"weekly", "async"}}
-    assert await store.get_watched_hashtags(300) is None
 
 
-async def test_lobby_target_roundtrip(store):
-    assert await store.get_all_lobby_targets() == {}
-    await store.set_lobby_target(100, channel_id=555, ping_role_id=999)
-    await store.set_lobby_target(200, channel_id=666, ping_role_id=None)
-    targets = await store.get_all_lobby_targets()
-    assert targets[100].channel_id == 555 and targets[100].ping_role_id == 999
-    assert targets[200].channel_id == 666 and targets[200].ping_role_id is None
+async def test_watch_rules_roundtrip(store):
+    assert await store.get_all_watch_rules() == {}
+    await store.set_watch_rules(100, {
+        "sync": WatchRule(hashtag="sync", channel_id=555, ping_role_id=999),
+        # two hashtags may share one channel; this one doesn't ping.
+        "async": WatchRule(hashtag="async", channel_id=555),
+    })
+    await store.set_watch_rules(200, {"weekly": WatchRule(hashtag="weekly", channel_id=666)})
+    rules = await store.get_all_watch_rules()
+    assert rules[100]["sync"] == WatchRule("sync", 555, 999)
+    assert rules[100]["async"] == WatchRule("async", 555, None)
+    assert rules[200] == {"weekly": WatchRule("weekly", 666, None)}
+    # Setting replaces the whole rule set, so a removal persists.
+    await store.set_watch_rules(100, {"sync": WatchRule(hashtag="sync", channel_id=555)})
+    assert set((await store.get_all_watch_rules())[100]) == {"sync"}
+
+
+async def test_forum_tag_keywords_roundtrip(store):
+    assert await store.get_all_forum_tag_keywords() == {}
+    await store.set_forum_tag_keywords(555, {10: ("sync",), 11: ("async", "weekly async")})
+    await store.set_forum_tag_keywords(666, {12: ("race",)})
+    got = await store.get_all_forum_tag_keywords()
+    assert got[555] == {10: ("sync",), 11: ("async", "weekly async")}
+    assert got[666] == {12: ("race",)}
+    # An empty keyword list drops the tag rather than storing a mapping that can never match.
+    await store.set_forum_tag_keywords(555, {10: ("sync",), 11: ()})
+    assert (await store.get_all_forum_tag_keywords())[555] == {10: ("sync",)}
+
+
+async def test_date_prefix_flag(store):
+    assert await store.get_all_date_prefix_guilds() == set()
+    await store.set_date_prefix(100, True)
+    await store.set_date_prefix(200, False)
+    assert await store.get_all_date_prefix_guilds() == {100}
+    await store.set_date_prefix(100, False)
+    assert await store.get_all_date_prefix_guilds() == set()
 
 
 async def test_auto_thread_linkage_and_reverse_lookup(store):

@@ -9,7 +9,7 @@ Per-thread lifecycle (persisted status in parentheses):
                                                                │
     on-demand: a command (run_admin) re-resolves (re-scrapes the port) and reconnects ◀┘
 
-Once a room has been live and the server disconnects us, we do NOT auto-reconnect — we stay dormant
+Once a room has been live and the server disconnects us, we do NOT auto-reconnect - we stay dormant
 and only reconnect when a command needs the room. Every bring-up re-resolves first, so an async
 room that went idle and re-hosted on a new port is picked up automatically.
 """
@@ -153,7 +153,7 @@ class Supervisor:
     async def _start_until_live(self, thread_id: int) -> None:
         """Try to bring a thread up, polling only while it is not-yet-live (PENDING).
 
-        Once a room has been reachable and later drops, we do NOT loop here — reconnect is lazy
+        Once a room has been reachable and later drops, we do NOT loop here - reconnect is lazy
         (on demand via run_admin).
         """
         while thread_id in self._conns:
@@ -163,7 +163,7 @@ class Supervisor:
             if binding is None or binding.closed:
                 return
             if binding.status == Status.PENDING:
-                await asyncio.sleep(_PENDING_POLL)  # signup phase / no port yet — keep watching
+                await asyncio.sleep(_PENDING_POLL)  # signup phase / no port yet - keep watching
                 continue
             return  # DISCONNECTED / auth issue → dormant, reconnect on demand
 

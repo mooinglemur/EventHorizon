@@ -1,14 +1,14 @@
 """Feed relay filtering: decide whether a room event should be posted into the thread.
 
 A filter has two axes:
-  * categories — which kinds of events pass: items / hints / chat / joins / progress / commands
+  * categories - which kinds of events pass: items / hints / chat / joins / progress / commands
     (plus "other" for unrecognized types, included only by whole-feed presets).
-  * item importance — for item events, filter by the item's flags (progression/useful/trap/filler).
+  * item importance - for item events, filter by the item's flags (progression/useful/trap/filler).
 
 ``feed_mode`` (stored per thread) is one of:
-  * ``"off"``                       — relay nothing (default)
+  * ``"off"``                       - relay nothing (default)
   * a preset name (see PRESET_CHOICES)
-  * ``"custom:<cat,cat,...>|<level>"`` — an explicit, composable filter built via /ap feed toggles
+  * ``"custom:<cat,cat,...>|<level>"`` - an explicit, composable filter built via /ap feed toggles
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ _CATEGORY: dict[str, str] = {
 }
 ALL_CATEGORIES = set(_CATEGORY.values()) | {"other"}
 
-# Categories exposed as /ap feed toggles (not "other" — that's an implicit catch-all).
+# Categories exposed as /ap feed toggles (not "other" - that's an implicit catch-all).
 CATEGORY_TOGGLES = ["items", "hints", "chat", "joins", "progress", "commands"]
 
 # (value, label) for the item-importance choice.

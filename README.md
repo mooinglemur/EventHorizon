@@ -2,14 +2,14 @@
 
 A Discord bot that binds **forum threads** to running **Archipelago** multiworld rooms and lets
 privileged users drive each room's **admin interface** from Discord. Many syncs and asyncs run at
-once — each lives in its own forum thread, and all state is tracked per-thread.
+once - each lives in its own forum thread, and all state is tracked per-thread.
 
 ## How it works
 
 There is no Archipelago admin REST API. EventHorizon connects to a room's MultiServer over
 WebSocket as a `TextOnly` spectator, authenticates with `!admin login <server_password>`, and then
 proxies admin actions (`/release`, `/send`, `/hint`, `/option`, …) as `!admin /...` commands. It can
-optionally relay the room's activity feed into the thread — off by default. `/ap feed` filters what's
+optionally relay the room's activity feed into the thread - off by default. `/ap feed` filters what's
 shown, either via a quick `preset` (`all`, `no-filler`, `progression`, `no-commands`, `no-chat`,
 `chat-only`) or composable per-category toggles (`items`, `hints`, `chat`, `joins`, `progress`,
 `commands`) plus an `item_level` (`all`/`no_filler`/`progression`). This works for both
@@ -17,25 +17,25 @@ archipelago.gg-hosted and self-hosted rooms.
 
 Connections are **lazy**: the bot connects to a room on demand (when a command needs it or you
 configure the thread), stays connected while the feed flows, and goes dormant when the server drops
-it — reconnecting on the next command. On restart it connects to nothing until a command arrives.
+it - reconnecting on the next command. On restart it connects to nothing until a command arrives.
 
 Each thread is bound to a room through one of three sources (highest priority first):
 
-1. **`/ap lobby <room_uuid>`** — an [ap-lobby.ionium.us](https://ap-lobby.ionium.us) room. The bot
+1. **`/ap lobby <room_uuid>`** - an [ap-lobby.ionium.us](https://ap-lobby.ionium.us) room. The bot
    reads the current host/port from the lobby's `GET /api/room/<uuid>` API (structured, survives
    port rotation). The room UUID is stable from signup day, so a thread can be bound days before
    the Archipelago room is generated (it sits `pending` until the room goes live).
-2. **`/ap room <url>`** (or auto-detect from the earliest privileged-role post) — an
+2. **`/ap room <url>`** (or auto-detect from the earliest privileged-role post) - an
    `archipelago.gg/room/<key>` link. The stable key is scraped for the current host/port.
-3. **`/ap bind <host:port>`** — manual coordinates for self-hosted rooms or as an override.
+3. **`/ap bind <host:port>`** - manual coordinates for self-hosted rooms or as an override.
 
 Two more per-thread settings complete a binding:
 
-- **`/ap slot`** — the Archipelago **slot (player) name** the bot connects as. This is required:
+- **`/ap slot`** - the Archipelago **slot (player) name** the bot connects as. This is required:
   Archipelago has no anonymous spectator, so the bot must join on a real slot that exists in the
   room (multiple clients may share a slot, so it rides alongside the real player). The prompt is a
   modal pre-filled with a suggested slot for lobby-bound rooms, which you confirm or edit.
-- **`/ap password`** — the room's passwords, entered in a **private modal** (a popup only the
+- **`/ap password`** - the room's passwords, entered in a **private modal** (a popup only the
   submitter sees) so secrets never appear in the channel. Archipelago has two independent settings
   (host.yaml `server_options`): the **admin password** (`server_password`, for `!admin login`) and
   the **connect password** (`password`, only if the room requires one to join). The modal takes
@@ -46,19 +46,19 @@ A thread stays `pending` until it has both a slot name and (if the room needs on
 ## Discord application setup (intents & permissions)
 
 **OAuth2 scopes** (invite the bot with both): `bot` and `applications.commands` (the latter lets the
-app register slash commands — global and guild).
+app register slash commands - global and guild).
 
 **Privileged gateway intents** (Developer Portal → your app → Bot → *Privileged Gateway Intents*):
 
-- **Message Content** — enable this. The bot uses it to read message bodies for auto-detecting an
+- **Message Content** - enable this. The bot uses it to read message bodies for auto-detecting an
   `archipelago.gg/room/…` link in a thread's posts. If you never use auto-detect, you can leave it
-  off (`/ap room` / `/ap bind` don't need it). It does **not** need history — just current posts.
-- **Server Members** — not needed by Phase 1 (`interaction.user` already carries the member's roles,
+  off (`/ap room` / `/ap bind` don't need it). It does **not** need history - just current posts.
+- **Server Members** - not needed by Phase 1 (`interaction.user` already carries the member's roles,
   and the guild owner id comes with the guild object). It is **enabled on the reference app** ahead of
-  a future per-multiworld-role feature that will match lobby-YAML Discord IDs to guild members — but
+  a future per-multiworld-role feature that will match lobby-YAML Discord IDs to guild members - but
   the bot code doesn't request it yet (`Intents.default()` omits it; a future change sets
   `intents.members = True`).
-- **Presence** — **not** needed.
+- **Presence** - **not** needed.
 
 **Bot permissions** (grant to the bot's role in the forum channels it manages):
 
@@ -67,18 +67,18 @@ app register slash commands — global and guild).
 | View Channel | See the forum channel and its threads |
 | Send Messages in Threads | Post the feed relay and non-ephemeral replies into threads |
 | Send Messages | Replies in non-thread channels (most `/ap` replies are ephemeral; included for safety) |
-| Read Message History | Auto-detect: scan a thread's earliest posts for a room URL (optional — only with auto-detect) |
+| Read Message History | Auto-detect: scan a thread's earliest posts for a room URL (optional - only with auto-detect) |
 | Manage Threads | Edit a thread's name/state (e.g. set the thread title) |
-| Manage Channels | Edit the forum **channel's** topic/post-guidelines (broad permission — omit if you only edit thread titles) |
-| Manage Messages | Delete users' command messages (optional — wired for, but may go unused) |
+| Manage Channels | Edit the forum **channel's** topic/post-guidelines (broad permission - omit if you only edit thread titles) |
+| Manage Messages | Delete users' command messages (optional - wired for, but may go unused) |
 | View Audit Log | Read the `bot_add` entry to make **whoever invited the bot** that server's initial admin (falls back to the server owner if absent) |
 
-No permission is needed to pop up **modals** (`/ap password`, `/ap slot`) — that's part of the
+No permission is needed to pop up **modals** (`/ap password`, `/ap slot`) - that's part of the
 interaction flow.
 
 The table above is what EventHorizon actually uses today. The reference instance, however, is
 invited with a broader forward-looking set (voice, events, extra thread/moderation perms) so new
-features won't need re-authorization — see **Permissive Discord bot permissions** below for the full
+features won't need re-authorization - see **Permissive Discord bot permissions** below for the full
 breakdown. That set is integer `7729013027368912`:
 
 ```
@@ -104,22 +104,40 @@ Access control (admins only, under the `/ap access` subgroup): `/ap access admin
 `/ap access revoke`, `/ap access roles` manage which roles may use `/ap`; `/ap access channel_add`,
 `/ap access channel_remove`, `/ap access channels` control which channels `/ap` works in.
 
-Lobby hashtag watch (admins only, under the `/ap watch` subgroup): `/ap watch add #tag` /
-`/ap watch remove #tag` set which ap-lobby hashtags this server tracks; `/ap watch channel #channel`
-sets where auto-threads are opened (forum **or** text); `/ap watch ping @role` sets an optional role
-to ping on new rooms (omit the role to clear); `/ap watch list` shows the whole config and whether
-it's active. Watching activates only once **both** a hashtag and a target channel are set.
+Lobby hashtag watch (admins only, under the `/ap watch` subgroup): **each hashtag is mapped to its
+own channel** - `/ap watch add #tag #channel [@role]` watches a hashtag, says where its threads open
+(forum **or** text), and optionally which role to ping for it. Several hashtags may point at the same
+channel, and each carries its own ping role. `/ap watch remove #tag` drops one; `/ap watch ping #tag
+[@role]` changes or clears just that hashtag's ping; `/ap watch date_prefix on|off` toggles the
+thread-name date prefix (below); `/ap watch list` shows the whole config. Watching is active as soon
+as one hashtag is mapped - there is no separate channel step to complete.
+
+Forum tag mapping (admins only, under the `/ap tags` subgroup): map a forum channel's **Discord tags**
+to words the bot looks for in the lobby room. `/ap tags set #forum <tag> <keywords>` (the tag name
+autocompletes from the channel), `/ap tags clear #forum <tag>`, `/ap tags list #forum`. Keywords are
+comma-separated, or space-separated when there's no comma (`sync async`, or `weekly sync, sync` for a
+multi-word one). A keyword matches case-insensitively on a **word boundary**, bare or hashtagged, in
+the room's **name or description** - so `sync` matches "Sync", "#sync" and "weekly sync" but never the
+"sync" inside "async". Tags are applied when the thread is created (Discord allows at most 5).
 
 Once active, the bot polls the lobby (`GET /api/rooms`, ~once a minute) for open rooms and, per
-server, **opens a thread** for each room carrying a watched hashtag (titled from the room name, once)
-with a bot-maintained **top-of-thread post** showing the closing time. It **re-edits that post** when
-the closing time changes and marks it closed when the room closes or drops the tag. Threads are keyed
-to the lobby room UUID (`UNIQUE(guild_id, lobby_room_id)`), so a restart or re-poll never
-double-creates. Needs `LOBBY_API_KEY` (the listing endpoint is admin-guarded); tune the cadence with
+server, **opens a thread** for each room carrying a watched hashtag, in that hashtag's channel, with a
+bot-maintained **top-of-thread post** carrying a link to the lobby room (`LOBBY_API_BASE/room/<uuid>`,
+wrapped in `<…>` so Discord doesn't attach a preview embed), its tags, and the closing time. It
+**re-edits that post** when the closing time changes and marks it closed when the room closes or drops
+the tag. Threads are keyed to the lobby room UUID (`UNIQUE(guild_id, lobby_room_id)`), so a restart or
+re-poll never double-creates - and a room matching *two* mapped hashtags still gets one thread, opened
+in the alphabetically-first matching hashtag's channel (logged at WARNING so the overlap is visible).
+Needs `LOBBY_API_KEY` (the listing endpoint is admin-guarded); tune the cadence with
 `AP_LOBBY_POLL_SECONDS` (0 disables). Pinging a role needs **Mention Everyone** (in the permissive
 perm set); creating threads needs **Create Public Threads** + **Send Messages in Threads**.
 
-**Channel scoping:** the bot works in **any** kind of thread — forum posts *and* threads inside a
+**Thread names** are taken from the lobby room's name, set once at creation and then owned by whoever
+curates the channel - the bot never renames a thread afterwards. With `/ap watch date_prefix on`, the
+name is prefixed with the room's **close date in UTC** (`YYYY-MM-DD`), unless the room name already
+starts with an ISO date (no double-dating) or the room has no close date.
+
+**Channel scoping:** the bot works in **any** kind of thread - forum posts *and* threads inside a
 text/announcement channel. By default `/ap` is allowed in any thread. Once an admin adds one or more
 channels with `/ap access channel_add #channel` (forum or text), `/ap` is restricted to threads in
 those channels (binding and admin commands elsewhere are refused). Removing the last allowed channel
@@ -130,20 +148,20 @@ Discord's 25-subcommand-per-command limit.)
 
 Only `DISCORD_TOKEN` is required to run. Permissions form three tiers:
 
-1. **Super-admins** — *optional*, global, from `AP_SUPER_ADMIN_IDS` (numeric user ids). They may use
+1. **Super-admins** - *optional*, global, from `AP_SUPER_ADMIN_IDS` (numeric user ids). They may use
    `/ap` in every guild. Set these only if you want cross-guild operators; most installs don't.
-2. **Per-guild bot admins** — stored in the database, one list per server. When the bot is added to
+2. **Per-guild bot admins** - stored in the database, one list per server. When the bot is added to
    a server, **whoever invited it becomes that server's initial admin automatically** (determined
    from the audit log's bot-add entry, falling back to the server owner if the bot lacks the
    *View Audit Log* permission). Admins manage the server's admins and roles: `/ap access admin_add`,
    `/ap access admin_remove`, `/ap access admins`.
-3. **Privileged roles** — per-guild; members may run operational `/ap` commands. Admins manage them
+3. **Privileged roles** - per-guild; members may run operational `/ap` commands. Admins manage them
    with `/ap access grant @Role`, `/ap access revoke @Role`, `/ap access roles`.
 
 So a fresh server needs no config: the inviter is the admin and grants roles from there. Removing
 the last admin is blocked when there are no super-admins, to avoid locking a server out.
 
-Commands are registered **globally**, so `/ap` works in every guild the bot is invited to — there
+Commands are registered **globally**, so `/ap` works in every guild the bot is invited to - there
 is no guild id to configure. The set of active guilds is just wherever the bot has been added
 (tracked from the gateway, logged on startup / join / leave). Invite the bot with the *View Audit
 Log* permission so it can auto-detect who added it.
@@ -151,7 +169,7 @@ Log* permission so it can auto-detect who added it.
 ## Persistent state
 
 - **Durable state** (thread bindings, per-guild roles/admins) lives in EventHorizon's **own
-  PostgreSQL** database (`DATABASE_URL`). It is dedicated to the bot — there is no connection to the
+  PostgreSQL** database (`DATABASE_URL`). It is dedicated to the bot - there is no connection to the
   lobby's database; the bot talks to the lobby only via the lobby API. The bundled compose runs a
   Postgres sidecar with data under `./pgdata`.
 - **Encryption key** (`fernet.key`, for stored room passwords) lives in `EVENTHORIZON_DATA_DIR`
@@ -160,6 +178,31 @@ Log* permission so it can auto-detect who added it.
 
 Back up both `./pgdata` and `./data` (or the DB + the key). Schema is created automatically on
 startup; additive migrations live in `BindingStore._migrate`.
+
+## Logging
+
+Logs go to stdout (so `docker compose logs -f eventhorizon` is the whole story) at **INFO** by
+default. Set `LOG_LEVEL` (`CRITICAL`/`ERROR`/`WARNING`/`INFO`/`DEBUG`) to change it; an unknown
+value fails at startup rather than silently staying at INFO. `DEBUG` also unmutes discord.py's own
+gateway chatter, which is verbose.
+
+Every `/ap` invocation is audited on one INFO line - the command, its options, who ran it, and
+where:
+
+```
+2026-08-02 12:00:00,000 INFO    eventhorizon.cogs.ap: /ap release player=Foo | by moo(1234) guild=55 channel=99
+2026-08-02 12:00:00,000 INFO    eventhorizon.cogs.ap: !admin thread=99 line=/release Foo | by moo(1234) guild=55 channel=99
+2026-08-02 12:00:01,000 INFO    eventhorizon.cogs.ap: /ap access grant role=Runners(77) | by moo(1234) guild=55 channel=99
+2026-08-02 12:00:02,000 INFO    eventhorizon.cogs.ap: /ap status | by nobody(9) guild=55 channel=99 | denied: not privileged
+```
+
+Refusals (not privileged, not a bot admin, channel not on the `/ap` allowlist) are logged with a
+`denied:` outcome, and the `!admin` line the bot actually sends to the room is logged separately
+from the slash command that produced it. The modal-collected commands (`/ap password`, `/ap slot`)
+log which fields changed - **never** the password values. Secrets are also redacted when they'd
+otherwise ride along in an option (`/ap option name=server_password value=***`) or in free text
+(`/ap say /option server_password ***`); the formatting is pure and unit-tested in
+[eventhorizon/audit.py](eventhorizon/audit.py).
 
 ## Setup (local)
 
@@ -193,7 +236,7 @@ DATABASE_URL=postgresql://eventhorizon:pw@localhost:5432/eventhorizon_test pytes
 
 Unit tests (crypto, protocol/feed parsing, filters, resolver, config) need nothing external.
 Integration tests exercise the real Postgres `BindingStore` and the connection supervisor (against a
-fake Archipelago server) and require a **dedicated test database** — the fixtures `TRUNCATE` tables.
+fake Archipelago server) and require a **dedicated test database** - the fixtures `TRUNCATE` tables.
 `scripts/verify_pg.py` is a standalone (no-pytest) smoke test for the same DB paths.
 
 CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs `ruff` + the full `pytest` suite on

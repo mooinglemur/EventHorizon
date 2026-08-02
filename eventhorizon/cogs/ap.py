@@ -13,11 +13,13 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from .. import audit
 from ..archipelago import feed
 from ..archipelago.resolver import extract_room_key
 from ..archipelago.supervisor import NotLiveError
-from ..db import Binding, Source, Status
+from ..db import Binding, Source, Status, WatchRule
 from ..lobby_api import LobbyApiError, normalize_hashtag
+from ..lobby_post import parse_keywords
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +27,40 @@ log = logging.getLogger(__name__)
 def _bot(interaction: discord.Interaction):
     # The client is always our EventHorizonBot; typed loosely to avoid a circular import.
     return interaction.client
+
+
+def log_command(
+    interaction: discord.Interaction,
+    *,
+    command: str | None = None,
+    params: dict | None = None,
+    outcome: str | None = None,
+) -> None:
+    """Emit one INFO audit line for a command (or modal) interaction.
+
+    Called from ``APGroup.interaction_check``, which runs exactly once per ``/ap`` invocation -
+    for nested groups discord.py only runs the *immediate* parent's check, so there's no double
+    logging. Modal submissions don't pass through a check and log themselves.
+    """
+    if command is None:
+        invoked = interaction.command
+        command = f"/{invoked.qualified_name}" if invoked is not None else "/?"
+    if params is None:
+        namespace = getattr(interaction, "namespace", None)
+        params = dict(vars(namespace)) if namespace is not None else {}
+    user = interaction.user
+    log.info(
+        "%s",
+        audit.format_invocation(
+            command=command,
+            user=getattr(user, "name", "?"),
+            user_id=getattr(user, "id", None),
+            guild_id=interaction.guild_id,
+            channel_id=interaction.channel_id,
+            params=params,
+            outcome=outcome,
+        ),
+    )
 
 
 async def _require_thread(interaction: discord.Interaction) -> discord.Thread | None:
@@ -35,6 +71,7 @@ async def _require_thread(interaction: discord.Interaction) -> discord.Thread | 
         )
         return None
     if not _bot(interaction).is_channel_allowed(interaction.guild_id, channel.parent_id):
+        log_command(interaction, outcome="denied: channel not allowed")
         await interaction.response.send_message(
             "`/ap` isn't enabled in this channel. A bot admin can allow it with "
             "`/ap access channel_add`.",
@@ -47,8 +84,8 @@ async def _require_thread(interaction: discord.Interaction) -> discord.Thread | 
 class PasswordModal(discord.ui.Modal, title="Set room passwords"):
     """Private popup for the room's two Archipelago passwords (never shown in the channel):
 
-    - **Admin password** (host.yaml ``server_password``) — required for ``!admin`` actions.
-    - **Connect password** (host.yaml ``password``) — only if the room requires one to join.
+    - **Admin password** (host.yaml ``server_password``) - required for ``!admin`` actions.
+    - **Connect password** (host.yaml ``password``) - only if the room requires one to join.
 
     A blank field leaves that password unchanged. Inputs are built per-instance so values can't
     leak across concurrent modals.
@@ -85,7 +122,7 @@ class PasswordModal(discord.ui.Modal, title="Set room passwords"):
 
 
 class SlotModal(discord.ui.Modal, title="Set spectator slot name"):
-    """Popup for the Archipelago slot the bot connects as (required — no slotless spectators).
+    """Popup for the Archipelago slot the bot connects as (required - no slotless spectators).
 
     Pre-filled with a suggested slot when we can derive one from the lobby, but always editable and
     confirmed here so it's explicitly set at bind time. The TextInput is built per-instance (not a
@@ -113,7 +150,9 @@ class SlotModal(discord.ui.Modal, title="Set spectator slot name"):
 class APGroup(app_commands.Group):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if _bot(interaction).is_privileged(interaction.user, interaction.guild_id):
+            log_command(interaction)
             return True
+        log_command(interaction, outcome="denied: not privileged")
         await interaction.response.send_message(
             "You don't have permission to use `/ap`.", ephemeral=True
         )
@@ -125,7 +164,7 @@ class APCog(commands.Cog):
     # Access control lives in a nested group so the top-level /ap stays under Discord's 25-subcommand
     # cap. It must be an APGroup (not a plain Group): discord.py runs the *immediate* parent's
     # interaction_check for nested commands and does not walk up to /ap, so the access group needs its
-    # own is_privileged gate — the list subcommands (admins/roles/channels) rely on it. Mutating
+    # own is_privileged gate - the list subcommands (admins/roles/channels) rely on it. Mutating
     # subcommands additionally enforce admin via _require_guild_admin.
     access = APGroup(
         name="access",
@@ -137,6 +176,13 @@ class APCog(commands.Cog):
     watch = APGroup(
         name="watch",
         description="Watch ap-lobby hashtags to auto-track rooms (admins only)",
+        parent=ap,
+    )
+    # Discord forum tag -> keyword mapping. A sibling subgroup rather than `/ap watch tags …`:
+    # Discord allows only two levels (command -> subgroup -> subcommand), so no third level exists.
+    tags = APGroup(
+        name="tags",
+        description="Map a forum channel's tags to words found in a room (admins only)",
         parent=ap,
     )
 
@@ -231,9 +277,19 @@ class APCog(commands.Cog):
                 thread_id, self.bot.secrets.encrypt(connect.strip())
             )
             updated.append("connect password")
+        # Log that passwords changed and which ones - never the values themselves. ("admin"/
+        # "connect" rather than the full labels: bare `password` in a value trips the redactor.)
+        changed = "+".join(kind for kind, label in (("admin", "admin password"),
+                                                    ("connect", "connect password"))
+                           if label in updated)
+        log_command(
+            interaction,
+            command="/ap password (modal)",
+            params={"thread": thread_id, "set": changed or "nothing"},
+        )
         if not updated:
             await interaction.response.send_message(
-                "No changes — both fields were blank.", ephemeral=True
+                "No changes - both fields were blank.", ephemeral=True
             )
             return
         self.bot.supervisor.start(thread_id)  # (re)connect now that credentials changed
@@ -274,6 +330,11 @@ class APCog(commands.Cog):
         if not slot_name:
             await interaction.response.send_message("Slot name can't be empty.", ephemeral=True)
             return
+        log_command(
+            interaction,
+            command="/ap slot (modal)",
+            params={"thread": thread_id, "slot": slot_name},
+        )
         await self.bot.store.set_slot_name(thread_id, slot_name)
         self.bot.supervisor.start(thread_id)  # (re)connect now that we have a slot
         await interaction.response.send_message(
@@ -327,7 +388,7 @@ class APCog(commands.Cog):
         if preset is not None:
             new_mode = preset.value
         elif not specified and item_level is None:
-            # Nothing to change — just report the current filter.
+            # Nothing to change - just report the current filter.
             await interaction.response.send_message(
                 f"Current feed filter: **{feed.describe(binding.feed_mode)}**", ephemeral=True
             )
@@ -365,8 +426,8 @@ class APCog(commands.Cog):
         await interaction.response.send_message(
             f"**Source:** {binding.source.value}\n"
             f"**Target:** {target}\n"
-            f"**Spectator slot:** {f'`{binding.slot_name}`' if binding.slot_name else '— (set `/ap slot`)'}\n"
-            f"**Last host:port:** {binding.host or '—'}:{binding.port or '—'}\n"
+            f"**Spectator slot:** {f'`{binding.slot_name}`' if binding.slot_name else '- (set `/ap slot`)'}\n"
+            f"**Last host:port:** {binding.host or '-'}:{binding.port or '-'}\n"
             f"**Admin password:** {admin_pw}   **Connect password:** {connect_pw}\n"
             f"**Feed relay:** {binding.feed_mode}\n"
             f"**State:** {'CLOSED' if binding.closed else ('LIVE' if live else binding.status.value)}",
@@ -385,7 +446,7 @@ class APCog(commands.Cog):
         await self.bot.store.set_closed(thread.id, True)
         await self.bot.supervisor.stop(thread.id)  # disconnect + cancel tasks
         await interaction.response.send_message(
-            "Room **closed** — disconnected and won't reconnect. Config is kept; `/ap open` to reopen.",
+            "Room **closed** - disconnected and won't reconnect. Config is kept; `/ap open` to reopen.",
             ephemeral=True,
         )
 
@@ -403,7 +464,7 @@ class APCog(commands.Cog):
             return
         await self.bot.store.set_closed(thread.id, False)
         await interaction.response.send_message(
-            "Room **reopened** — it will connect on the next command.", ephemeral=True
+            "Room **reopened** - it will connect on the next command.", ephemeral=True
         )
 
     @ap.command(name="unbind", description="Disconnect and forget this thread's room binding.")
@@ -459,6 +520,7 @@ class APCog(commands.Cog):
             return False
         if self.bot.is_guild_admin(interaction.user, interaction.guild_id):
             return True
+        log_command(interaction, outcome="denied: not a bot admin")
         await interaction.response.send_message(
             "Only a bot admin for this server (or a global super-admin) can do that.", ephemeral=True
         )
@@ -485,7 +547,7 @@ class APCog(commands.Cog):
         # Guard against locking the server out: don't remove the last admin unless a super-admin exists.
         if admins == {user.id} and not self.bot.config.super_admin_ids:
             await interaction.response.send_message(
-                "That's the last bot admin and there are no super-admins — add another admin first "
+                "That's the last bot admin and there are no super-admins - add another admin first "
                 "so the server doesn't get locked out.",
                 ephemeral=True,
             )
@@ -539,7 +601,7 @@ class APCog(commands.Cog):
             await interaction.response.send_message("Run this in a server.", ephemeral=True)
             return
         ids = sorted(self.bot.privileged_role_ids.get(interaction.guild_id, set()))
-        lines = [f"<@&{rid}>" for rid in ids] or ["(none — admins only)"]
+        lines = [f"<@&{rid}>" for rid in ids] or ["(none - admins only)"]
         await interaction.response.send_message(
             "**Privileged roles (this server):**\n" + "\n".join(lines), ephemeral=True
         )
@@ -594,7 +656,7 @@ class APCog(commands.Cog):
         ids = sorted(self.bot.allowed_channel_ids.get(interaction.guild_id, set()))
         if not ids:
             await interaction.response.send_message(
-                "**Allowed channels (this server):** (none set — `/ap` works in any thread). "
+                "**Allowed channels (this server):** (none set - `/ap` works in any thread). "
                 "Add one with `/ap access channel_add` to restrict it.",
                 ephemeral=True,
             )
@@ -606,9 +668,22 @@ class APCog(commands.Cog):
 
     # ================= Lobby hashtag watch (guild admins) =================
 
-    @watch.command(name="add", description="Watch a lobby hashtag to auto-track its rooms (admins only).")
-    @app_commands.describe(hashtag="Lobby hashtag to watch, e.g. #mclabsync (the # is optional)")
-    async def watch_add(self, interaction: discord.Interaction, hashtag: str) -> None:
+    @watch.command(
+        name="add",
+        description="Watch a lobby hashtag and set which channel its rooms open in (admins only).",
+    )
+    @app_commands.describe(
+        hashtag="Lobby hashtag to watch, e.g. #mclabsync (the # is optional)",
+        channel="Forum or text channel where this hashtag's threads are opened",
+        ping_role="Role to ping when one of this hashtag's threads opens (optional)",
+    )
+    async def watch_add(
+        self,
+        interaction: discord.Interaction,
+        hashtag: str,
+        channel: discord.ForumChannel | discord.TextChannel,
+        ping_role: discord.Role | None = None,
+    ) -> None:
         if not await self._require_guild_admin(interaction):
             return
         tag = normalize_hashtag(hashtag)
@@ -617,16 +692,20 @@ class APCog(commands.Cog):
                 "Give a hashtag, e.g. `#mclabsync`.", ephemeral=True
             )
             return
-        await self.bot.add_watched_hashtag(interaction.guild_id, tag)
-        target = self.bot.lobby_targets.get(interaction.guild_id)
-        if target and target.channel_id:
-            note = (
-                f" Open lobby rooms tagged `#{tag}` will be tracked in <#{target.channel_id}> "
-                "(checked about once a minute)."
-            )
-        else:
-            note = " Set a target channel with `/ap watch channel` to start tracking."
-        await interaction.response.send_message(f"Now watching `#{tag}`.{note}", ephemeral=True)
+        await self.bot.set_watch_rule(
+            interaction.guild_id,
+            WatchRule(
+                hashtag=tag,
+                channel_id=channel.id,
+                ping_role_id=ping_role.id if ping_role else None,
+            ),
+        )
+        ping = f" Pings {ping_role.mention}." if ping_role else ""
+        await interaction.response.send_message(
+            f"Watching `#{tag}` -> {channel.mention}.{ping} "
+            "Open lobby rooms with that hashtag are checked about once a minute.",
+            ephemeral=True,
+        )
 
     @watch.command(name="remove", description="Stop watching a lobby hashtag (admins only).")
     @app_commands.describe(hashtag="Lobby hashtag to stop watching (the # is optional)")
@@ -634,71 +713,183 @@ class APCog(commands.Cog):
         if not await self._require_guild_admin(interaction):
             return
         tag = normalize_hashtag(hashtag)
-        await self.bot.remove_watched_hashtag(interaction.guild_id, tag)
+        removed = await self.bot.remove_watch_rule(interaction.guild_id, tag)
         await interaction.response.send_message(
-            f"No longer watching `#{tag}`.", ephemeral=True
-        )
-
-    @watch.command(
-        name="channel",
-        description="Set where auto-tracked lobby threads are created (forum or text) (admins only).",
-    )
-    @app_commands.describe(channel="Forum or text channel to open auto-threads in")
-    async def watch_channel(
-        self,
-        interaction: discord.Interaction,
-        channel: discord.ForumChannel | discord.TextChannel,
-    ) -> None:
-        if not await self._require_guild_admin(interaction):
-            return
-        await self.bot.set_lobby_channel(interaction.guild_id, channel.id)
-        await interaction.response.send_message(
-            f"Auto-tracked lobby threads will be created in {channel.mention}. "
-            "Watching becomes active once at least one hashtag is set (`/ap watch add`).",
+            f"No longer watching `#{tag}`." if removed else f"`#{tag}` wasn't being watched.",
             ephemeral=True,
         )
 
     @watch.command(
         name="ping",
-        description="Set (or clear) the role pinged when an auto-thread opens (admins only).",
+        description="Set (or clear) the role pinged for one watched hashtag (admins only).",
     )
-    @app_commands.describe(role="Role to ping on new tracked rooms; omit to stop pinging")
+    @app_commands.describe(
+        hashtag="Which watched hashtag to change",
+        role="Role to ping for this hashtag; omit to stop pinging",
+    )
     async def watch_ping(
-        self, interaction: discord.Interaction, role: discord.Role | None = None
+        self, interaction: discord.Interaction, hashtag: str, role: discord.Role | None = None
     ) -> None:
         if not await self._require_guild_admin(interaction):
             return
-        await self.bot.set_lobby_ping_role(interaction.guild_id, role.id if role else None)
+        tag = normalize_hashtag(hashtag)
+        updated = await self.bot.set_watch_ping(
+            interaction.guild_id, tag, role.id if role else None
+        )
+        if not updated:
+            await interaction.response.send_message(
+                f"`#{tag}` isn't being watched - add it with `/ap watch add` first.",
+                ephemeral=True,
+            )
+            return
         msg = (
-            f"New tracked-room threads will ping {role.mention}."
+            f"New `#{tag}` threads will ping {role.mention}."
             if role
-            else "New tracked-room threads won't ping a role."
+            else f"New `#{tag}` threads won't ping a role."
         )
         await interaction.response.send_message(msg, ephemeral=True)
 
-    @watch.command(name="list", description="Show this server's lobby-watch config (tags, channel, ping).")
+    @watch.command(
+        name="date_prefix",
+        description="Prefix auto-thread names with the room's UTC close date (admins only).",
+    )
+    @app_commands.describe(enabled="On: prepend YYYY-MM-DD unless the room name already has one")
+    async def watch_date_prefix(self, interaction: discord.Interaction, enabled: bool) -> None:
+        if not await self._require_guild_admin(interaction):
+            return
+        await self.bot.set_date_prefix(interaction.guild_id, enabled)
+        await interaction.response.send_message(
+            "New auto-thread names will start with the room's **UTC close date** "
+            "(`YYYY-MM-DD`), unless the room name already begins with one."
+            if enabled
+            else "Auto-thread names will use the lobby room's name as-is.",
+            ephemeral=True,
+        )
+
+    @watch.command(name="list", description="Show this server's lobby-watch config.")
     async def watch_list(self, interaction: discord.Interaction) -> None:
         if interaction.guild_id is None:
             await interaction.response.send_message("Run this in a server.", ephemeral=True)
             return
-        tags = sorted(self.bot.watched_hashtags.get(interaction.guild_id, set()))
-        target = self.bot.lobby_targets.get(interaction.guild_id)
-        channel = f"<#{target.channel_id}>" if target and target.channel_id else "— (not set)"
-        ping = f"<@&{target.ping_role_id}>" if target and target.ping_role_id else "— (none)"
-        tag_line = ", ".join(f"`#{t}`" for t in tags) if tags else "— (none)"
-        active = bool(tags) and bool(target and target.channel_id)
-        status = (
-            "✅ **active** — polling for these tags."
-            if active
-            else "⏸️ **inactive** — set at least one hashtag *and* a channel to activate."
-        )
+        rules = self.bot.watch_rules.get(interaction.guild_id) or {}
+        if rules:
+            lines = []
+            for tag, rule in sorted(rules.items()):
+                ping = f" - pings <@&{rule.ping_role_id}>" if rule.ping_role_id else ""
+                lines.append(f"`#{tag}` -> <#{rule.channel_id}>{ping}")
+            body = "\n".join(lines)
+            status = "✅ **active** - polling for these hashtags."
+        else:
+            body = "(none - add one with `/ap watch add`)"
+            status = "⏸️ **inactive** - no hashtags watched."
+        prefix_on = interaction.guild_id in self.bot.date_prefix_guilds
         await interaction.response.send_message(
             f"**Lobby watch (this server)**\n"
-            f"Hashtags: {tag_line}\n"
-            f"Target channel: {channel}\n"
-            f"Ping role: {ping}\n"
+            f"{body}\n"
+            f"Thread-name date prefix: {'on' if prefix_on else 'off'}\n"
             f"{status}",
             ephemeral=True,
+        )
+
+    # ================= Forum tag keywords (guild admins) =================
+
+    async def _forum_tag_choices(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        """Autocomplete a tag name from the channel already picked in this same command."""
+        channel = getattr(interaction.namespace, "channel", None)
+        available = getattr(channel, "available_tags", None) or []
+        current = current.lower()
+        return [
+            app_commands.Choice(name=tag.name, value=tag.name)
+            for tag in available
+            if current in tag.name.lower()
+        ][:25]
+
+    @staticmethod
+    def _find_forum_tag(channel: discord.ForumChannel, name: str) -> "discord.ForumTag | None":
+        wanted = name.strip().lower()
+        return next((t for t in channel.available_tags if t.name.lower() == wanted), None)
+
+    @tags.command(
+        name="set",
+        description="Map a forum tag to words that, found in a room, apply it (admins only).",
+    )
+    @app_commands.describe(
+        channel="Forum channel the tag belongs to",
+        tag="Name of the forum tag (as shown in the channel's tag list)",
+        keywords="Words to look for, comma- or space-separated (e.g. `sync` or `sync, weekly sync`)",
+    )
+    @app_commands.autocomplete(tag=_forum_tag_choices)
+    async def tags_set(
+        self,
+        interaction: discord.Interaction,
+        channel: discord.ForumChannel,
+        tag: str,
+        keywords: str,
+    ) -> None:
+        if not await self._require_guild_admin(interaction):
+            return
+        forum_tag = self._find_forum_tag(channel, tag)
+        if forum_tag is None:
+            available = ", ".join(f"`{t.name}`" for t in channel.available_tags) or "(none)"
+            await interaction.response.send_message(
+                f"{channel.mention} has no tag named `{tag}`. Available: {available}",
+                ephemeral=True,
+            )
+            return
+        words = parse_keywords(keywords)
+        if not words:
+            await interaction.response.send_message(
+                "Give at least one keyword, or use `/ap tags clear` to remove the mapping.",
+                ephemeral=True,
+            )
+            return
+        await self.bot.set_forum_tag_keywords(channel.id, forum_tag.id, words)
+        shown = ", ".join(f"`{w}`" for w in words)
+        await interaction.response.send_message(
+            f"`{forum_tag.name}` in {channel.mention} will be applied to rooms mentioning "
+            f"{shown} (bare or hashtagged, in the room's name or description).",
+            ephemeral=True,
+        )
+
+    @tags.command(name="clear", description="Remove a forum tag's keyword mapping (admins only).")
+    @app_commands.describe(channel="Forum channel the tag belongs to", tag="Name of the forum tag")
+    @app_commands.autocomplete(tag=_forum_tag_choices)
+    async def tags_clear(
+        self, interaction: discord.Interaction, channel: discord.ForumChannel, tag: str
+    ) -> None:
+        if not await self._require_guild_admin(interaction):
+            return
+        forum_tag = self._find_forum_tag(channel, tag)
+        if forum_tag is None:
+            await interaction.response.send_message(
+                f"{channel.mention} has no tag named `{tag}`.", ephemeral=True
+            )
+            return
+        await self.bot.set_forum_tag_keywords(channel.id, forum_tag.id, ())
+        await interaction.response.send_message(
+            f"`{forum_tag.name}` in {channel.mention} is no longer applied automatically.",
+            ephemeral=True,
+        )
+
+    @tags.command(name="list", description="Show a forum channel's tag/keyword mappings.")
+    @app_commands.describe(channel="Forum channel to show")
+    async def tags_list(
+        self, interaction: discord.Interaction, channel: discord.ForumChannel
+    ) -> None:
+        mapping = self.bot.forum_tag_keywords.get(channel.id) or {}
+        by_id = {t.id: t for t in channel.available_tags}
+        lines = []
+        for tag_id, words in sorted(mapping.items()):
+            found = by_id.get(tag_id)
+            label = f"`{found.name}`" if found else f"(deleted tag {tag_id})"
+            lines.append(f"{label} <- " + ", ".join(f"`{w}`" for w in words))
+        unmapped = [t.name for t in channel.available_tags if t.id not in mapping]
+        body = "\n".join(lines) if lines else "(no mappings - set one with `/ap tags set`)"
+        extra = "\nUnmapped tags: " + ", ".join(f"`{n}`" for n in unmapped) if unmapped else ""
+        await interaction.response.send_message(
+            f"**Forum tags in {channel.mention}**\n{body}{extra}", ephemeral=True
         )
 
     # ================= Admin action commands =================
@@ -750,12 +941,19 @@ class APCog(commands.Cog):
                 "This room is **closed**. Use `/ap open` to reopen it.", ephemeral=True
             )
             return
+        # The line actually sent to the room - the slash command above doesn't always show it
+        # verbatim (e.g. /ap release → "/release Foo"), and this is the privileged action.
+        log_command(
+            interaction,
+            command="!admin",
+            params={"thread": thread.id, "line": audit.redact_secrets(command)},
+        )
         await interaction.response.defer(thinking=True)
         try:
             result = await self.bot.supervisor.run_admin(thread.id, command)
         except NotLiveError:
             await interaction.followup.send(
-                "Couldn't reach the room — it may be idle, down, or not created yet. "
+                "Couldn't reach the room - it may be idle, down, or not created yet. "
                 "Try again in a moment, or check `/ap status`.",
                 ephemeral=True,
             )

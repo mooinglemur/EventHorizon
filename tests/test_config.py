@@ -19,7 +19,7 @@ def _base_env(**extra):
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
     for k in ("DISCORD_TOKEN", "DATABASE_URL", "FERNET_KEY", "AP_SUPER_ADMIN_IDS",
-              "AP_PRIVILEGED_ROLE_IDS", "DISCORD_GUILD_ID"):
+              "AP_PRIVILEGED_ROLE_IDS", "DISCORD_GUILD_ID", "LOG_LEVEL"):
         monkeypatch.delenv(k, raising=False)
 
 
@@ -58,6 +58,25 @@ def test_env_fernet_key_wins(monkeypatch):
         monkeypatch.setenv(k, v)
     c = Config.load(dotenv=False)
     assert c.fernet_key == key
+
+
+def test_log_level_defaults_to_info(monkeypatch):
+    for k, v in _base_env().items():
+        monkeypatch.setenv(k, v)
+    assert Config.load(dotenv=False).log_level == "INFO"
+
+
+def test_log_level_normalized(monkeypatch):
+    for k, v in _base_env(LOG_LEVEL="debug").items():
+        monkeypatch.setenv(k, v)
+    assert Config.load(dotenv=False).log_level == "DEBUG"
+
+
+def test_bad_log_level_rejected(monkeypatch):
+    for k, v in _base_env(LOG_LEVEL="LOUD").items():
+        monkeypatch.setenv(k, v)
+    with pytest.raises(ConfigError, match="LOG_LEVEL"):
+        Config.load(dotenv=False)
 
 
 def test_super_admin_ids_parsing(monkeypatch):

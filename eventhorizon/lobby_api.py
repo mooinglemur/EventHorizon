@@ -1,6 +1,6 @@
 """Client for the ionium lobby API (ap-lobby.ionium.us).
 
-Auth is the shared ADMIN_TOKEN sent as ``X-Api-Key`` — the same mechanism the ``community-ap-tools``
+Auth is the shared ADMIN_TOKEN sent as ``X-Api-Key`` - the same mechanism the ``community-ap-tools``
 crate uses against this API. Today the only endpoint we need is ``GET /api/room/<uuid>``, which
 returns room metadata plus ``server_info { host, port }`` once the room is hosted (null before then).
 """
@@ -31,9 +31,9 @@ def _coerce_epoch(value: object) -> int | None:
 
     The lobby's ``/api/rooms`` returns ``close_date`` as an integer epoch (``time_t``). We also
     accept a naive ISO 8601 string (the pre-amendment format, treated as UTC) so the bot works
-    regardless of which side deploys first — see HANDOFF in the lobby repo.
+    regardless of which side deploys first - see HANDOFF in the lobby repo.
     """
-    if isinstance(value, bool):  # bool is an int subclass — reject it explicitly
+    if isinstance(value, bool):  # bool is an int subclass - reject it explicitly
         return None
     if isinstance(value, (int, float)):
         return int(value)
@@ -55,6 +55,17 @@ def normalize_hashtag(tag: str) -> str:
     leading '#'. ``"#MCLabSync"`` and ``"mclabsync"`` both become ``"mclabsync"``.
     """
     return tag.strip().lstrip("#").strip().lower()
+
+
+def room_page_url(base_url: str, room_id: str) -> str:
+    """The human-facing lobby page for a room: ``<base>/room/<uuid>``.
+
+    The lobby serves its web UI and its ``/api`` routes from the same host, so ``LOBBY_API_BASE``
+    doubles as the site root (a staging base therefore yields staging links, which is what we
+    want). This is the URL people need while a room is in signup - the archipelago.gg room doesn't
+    exist yet at that point.
+    """
+    return f"{base_url.rstrip('/')}/room/{room_id}"
 
 
 @dataclass
@@ -97,7 +108,7 @@ class LobbyOpenRoom:
     """A currently-open lobby room as returned by ``GET /api/rooms`` (the poll listing).
 
     ``hashtags`` are parsed server-side from the room's description and normalized (no '#',
-    lowercased). Kept intentionally lean — no yamls; fetch ``get_room(id)`` for slot detail.
+    lowercased). Kept intentionally lean - no yamls; fetch ``get_room(id)`` for slot detail.
     """
 
     id: str

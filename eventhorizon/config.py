@@ -1,7 +1,7 @@
 """Runtime configuration loaded from the environment (.env).
 
 Secrets/deployment config (Discord token, lobby API key, privileged roles) come from the
-environment. Persistent *state* — the sqlite database and the encryption key — lives under a single
+environment. Persistent *state* - the sqlite database and the encryption key - lives under a single
 data directory (``EVENTHORIZON_DATA_DIR``, default ``./data``) so a container needs only one mount.
 The Fernet key is generated and persisted there on first run, so there's no key to manage by hand.
 Durable bot state (bindings, per-guild settings) lives in PostgreSQL (``DATABASE_URL``).
@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 
 _DEFAULT_DATA_DIR = "data"
 _FERNET_KEY_FILE = "fernet.key"
+_LOG_LEVELS = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG")
 
 
 def _csv_ints(raw: str | None) -> frozenset[int]:
@@ -42,6 +43,16 @@ def _int_env(name: str, default: int) -> int:
         raise ConfigError(f"{name} must be an integer, got {raw!r}") from exc
 
 
+def _log_level_env(name: str, default: str) -> str:
+    """Validate a level name here so a typo fails at startup, not silently at INFO."""
+    raw = (os.environ.get(name) or "").strip().upper()
+    if not raw:
+        return default
+    if raw not in _LOG_LEVELS:
+        raise ConfigError(f"{name} must be one of {', '.join(_LOG_LEVELS)}, got {raw!r}")
+    return raw
+
+
 class ConfigError(RuntimeError):
     """Raised when required configuration is missing or malformed."""
 
@@ -61,6 +72,7 @@ class Config:
     data_dir: str
     database_url: str
     bot_slot_name: str
+    log_level: str  # root logger level; DEBUG also turns on discord.py's own chatter
 
     @classmethod
     def load(cls, *, dotenv: bool = True) -> "Config":
@@ -100,6 +112,7 @@ class Config:
             database_url=database_url,
             bot_slot_name=os.environ.get("AP_BOT_SLOT_NAME", "EventHorizon").strip()
             or "EventHorizon",
+            log_level=_log_level_env("LOG_LEVEL", "INFO"),
         )
 
 

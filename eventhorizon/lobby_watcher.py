@@ -1,18 +1,19 @@
 """Polls the ionium lobby for open rooms and detects, per guild, which rooms start or stop
 matching that guild's watched hashtags.
 
-This is the discovery half of Phase 2. It does not create threads or ping roles yet — it turns the
-lobby's open-room listing into a stream of per-guild ``WatchEvent``s (``entered`` / ``left``) and
-hands them to a callback. A future step will bind those events to forum-thread creation/lifecycle.
+This is the discovery half of Phase 2: it turns the lobby's open-room listing into a stream of
+per-guild ``WatchEvent``s (``entered`` / ``updated`` / ``left``) and hands them to a callback, which
+in ``bot.py`` creates and maintains the forum thread. The watcher only deals in hashtags - which
+channel a given hashtag routes to is the caller's business (see ``WatchRule``).
 
 Design notes:
 - The unit that matters is a *room crossing a guild's watch threshold*: it now matches at least one
   of that guild's watched tags, or it no longer does. That single signal cleanly covers "new open
   room with the tag", "existing room that gained the tag", "room that lost the tag", "room closed",
-  and "guild just (un)watched a tag" — because state is keyed on the match, not the cause.
+  and "guild just (un)watched a tag" - because state is keyed on the match, not the cause.
 - The diff is a pure function (``diff_rooms``) so it is unit-testable without any network or asyncio.
 - State is in-memory only. On (re)start the previous-match sets are empty, so the first poll emits
-  ``entered`` for every currently-matching room — an intentional reconcile so downstream can catch up
+  ``entered`` for every currently-matching room - an intentional reconcile so downstream can catch up
   on rooms that opened while the bot was down. Downstream must therefore be idempotent (dedupe on the
   room UUID / an existing binding).
 """
@@ -38,9 +39,9 @@ class WatchEvent:
     """A room changed relative to a guild's watch on this poll.
 
     ``kind``:
-      - ``"entered"`` — now matches ≥1 watched tag (new room, gained a tag, or newly watched).
-      - ``"updated"`` — still matching, but a lifecycle field changed (close time or locked state).
-      - ``"left"``    — no longer matches (lost a tag, room closed, or guild stopped watching).
+      - ``"entered"`` - now matches ≥1 watched tag (new room, gained a tag, or newly watched).
+      - ``"updated"`` - still matching, but a lifecycle field changed (close time or locked state).
+      - ``"left"``    - no longer matches (lost a tag, room closed, or guild stopped watching).
     ``room`` is the current room data, or the last-known data if it closed/vanished. ``matched`` is
     the watched tags involved. ``reason`` is a short human explanation for logging.
     """

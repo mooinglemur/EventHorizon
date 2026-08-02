@@ -17,6 +17,8 @@ def main() -> None:
         config = Config.load()
     except ConfigError as exc:
         raise SystemExit(f"Configuration error: {exc}")
+    # Applied after load(): LOG_LEVEL may come from .env, which Config.load() reads.
+    logging.getLogger().setLevel(config.log_level)
 
     bot = EventHorizonBot(config)
     # discord.py's run() manages the event loop and calls close() (our cleanup) on shutdown.

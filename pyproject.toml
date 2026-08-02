@@ -7,7 +7,7 @@ requires-python = ">=3.11"
 license = { file = "LICENSE" }
 dependencies = [
     # [voice] pulls PyNaCl + davey (the DAVE voice-encryption protocol); needs the system Opus
-    # codec at runtime too — see libopus0 in the Dockerfile. Floor is 2.7 (davey extra landed then).
+    # codec at runtime too - see libopus0 in the Dockerfile. Floor is 2.7 (davey extra landed then).
     "discord.py[voice]>=2.7",
     "websockets>=12.0",
     "httpx>=0.27",

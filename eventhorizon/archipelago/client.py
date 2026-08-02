@@ -55,8 +55,8 @@ class RoomClient:
     ) -> None:
         self.host = host
         self.port = port
-        self._connect_password = connect_password  # host.yaml password — Connect packet
-        self._admin_password = admin_password  # host.yaml server_password — !admin login
+        self._connect_password = connect_password  # host.yaml password - Connect packet
+        self._admin_password = admin_password  # host.yaml server_password - !admin login
         self._slot_name = slot_name
         self._uuid = uuid
         self._on_feed = on_feed
@@ -133,7 +133,7 @@ class RoomClient:
         if packet.get("cmd") != "PrintJSON":
             return
         if self._capture is not None:
-            # Capturing an admin command's reply — keep it plain text, don't relay.
+            # Capturing an admin command's reply - keep it plain text, don't relay.
             text = protocol.render_printjson(packet)
             if text:
                 self._capture.append(text)

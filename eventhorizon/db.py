@@ -12,27 +12,35 @@ import asyncpg
 
 log = logging.getLogger(__name__)
 
-# Per-guild id-set settings, stored as JSON under "<prefix><guild_id>":
+# Settings stored as JSON under "<prefix><id>":
 #   privileged_role_ids:<guild_id>  -> role ids allowed to use /ap        (runtime, via /ap grant)
 #   guild_admins:<guild_id>         -> user ids who administer the bot in that guild
 #   allowed_channel_ids:<guild_id>  -> forum channel ids where /ap may operate (via
 #                                      /ap access channel_add; empty/unset -> allowed in any thread)
-#   watched_hashtags:<guild_id>     -> lobby hashtags (strings) this guild watches for auto-tracking
-#                                      (via /ap watch add; empty/unset -> watches nothing)
-#   lobby_target:<guild_id>         -> JSON {channel_id, ping_role_id}: where the watcher opens
-#                                      auto-threads and which role (if any) it pings
+#   watch_rules:<guild_id>          -> JSON list of {hashtag, channel_id, ping_role_id}: each watched
+#                                      lobby hashtag and where its auto-threads go (via /ap watch add)
+#   forum_tag_keywords:<channel_id> -> JSON {forum_tag_id: [keyword, ...]}: which Discord forum tags
+#                                      to apply to an auto-thread, keyed on words found in the lobby
+#                                      room's name/description (via /ap tags set)
+#   thread_date_prefix:<guild_id>   -> "1"/"0": prepend the room's UTC close date to the thread name
 _PRIVILEGED_ROLES_PREFIX = "privileged_role_ids:"
 _GUILD_ADMINS_PREFIX = "guild_admins:"
 _ALLOWED_CHANNELS_PREFIX = "allowed_channel_ids:"
-_WATCHED_HASHTAGS_PREFIX = "watched_hashtags:"
-_LOBBY_TARGET_PREFIX = "lobby_target:"
+_WATCH_RULES_PREFIX = "watch_rules:"
+_FORUM_TAG_KEYWORDS_PREFIX = "forum_tag_keywords:"
+_DATE_PREFIX_PREFIX = "thread_date_prefix:"
 
 
 @dataclass(frozen=True)
-class LobbyTarget:
-    """Per-guild destination for watcher auto-threads: the channel and an optional ping role."""
+class WatchRule:
+    """One watched lobby hashtag and where its auto-threads land.
 
-    channel_id: int | None = None
+    The hashtag is the unit of configuration: several hashtags may point at the same channel, and
+    each carries its own optional ping role, so `#sync` and `#async` can notify different groups.
+    """
+
+    hashtag: str  # normalized: no '#', lowercased
+    channel_id: int
     ping_role_id: int | None = None
 
 
@@ -177,7 +185,7 @@ class BindingStore:
     async def _add_column_if_missing(self, table: str, column: str, decl: str) -> None:
         """Idempotently add a column (for additive migrations).
 
-        Table/column/decl are internal constants, not user input — safe to interpolate.
+        Table/column/decl are internal constants, not user input - safe to interpolate.
         """
         await self._db.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {decl}")
 
@@ -272,7 +280,7 @@ class BindingStore:
         return row is not None
 
     async def reset_live_status(self) -> None:
-        """On startup nothing is connected — demote any persisted 'live' to 'disconnected'."""
+        """On startup nothing is connected - demote any persisted 'live' to 'disconnected'."""
         await self._db.execute(
             "UPDATE thread_bindings SET status = $1 WHERE status = $2",
             Status.DISCONNECTED.value, Status.LIVE.value,
@@ -356,24 +364,6 @@ class BindingStore:
             for row in rows
         }
 
-    # -- per-guild string sets (generic over a key prefix) ---------------
-
-    async def _get_guild_str_set(self, prefix: str, guild_id: int) -> set[str] | None:
-        raw = await self.get_setting(f"{prefix}{guild_id}")
-        return {str(x) for x in json.loads(raw)} if raw is not None else None
-
-    async def _set_guild_str_set(self, prefix: str, guild_id: int, values: set[str]) -> None:
-        await self.set_setting(f"{prefix}{guild_id}", json.dumps(sorted(values)))
-
-    async def _get_all_guild_str_sets(self, prefix: str) -> dict[int, set[str]]:
-        rows = await self._db.fetch(
-            "SELECT key, value FROM settings WHERE key LIKE $1", prefix + "%"
-        )
-        return {
-            int(row["key"][len(prefix):]): {str(x) for x in json.loads(row["value"])}
-            for row in rows
-        }
-
     # privileged roles (per guild)
     async def get_privileged_role_ids(self, guild_id: int) -> set[int] | None:
         return await self._get_guild_id_set(_PRIVILEGED_ROLES_PREFIX, guild_id)
@@ -404,38 +394,77 @@ class BindingStore:
     async def get_all_allowed_channel_ids(self) -> dict[int, set[int]]:
         return await self._get_all_guild_id_sets(_ALLOWED_CHANNELS_PREFIX)
 
-    # watched lobby hashtags (per guild): normalized tag strings (no '#'). Empty/unset == none.
-    async def get_watched_hashtags(self, guild_id: int) -> set[str] | None:
-        return await self._get_guild_str_set(_WATCHED_HASHTAGS_PREFIX, guild_id)
+    # -- lobby watch rules (per guild): hashtag -> channel (+ optional ping role) ---------
 
-    async def set_watched_hashtags(self, guild_id: int, tags: set[str]) -> None:
-        await self._set_guild_str_set(_WATCHED_HASHTAGS_PREFIX, guild_id, tags)
+    async def set_watch_rules(self, guild_id: int, rules: dict[str, WatchRule]) -> None:
+        """Replace a guild's whole rule set (stored sorted by hashtag for a stable, readable row)."""
+        payload = [
+            {
+                "hashtag": rule.hashtag,
+                "channel_id": rule.channel_id,
+                "ping_role_id": rule.ping_role_id,
+            }
+            for _, rule in sorted(rules.items())
+        ]
+        await self.set_setting(f"{_WATCH_RULES_PREFIX}{guild_id}", json.dumps(payload))
 
-    async def get_all_watched_hashtags(self) -> dict[int, set[str]]:
-        return await self._get_all_guild_str_sets(_WATCHED_HASHTAGS_PREFIX)
-
-    # -- per-guild lobby auto-thread target (scalar config: channel + optional ping role) -----
-
-    async def set_lobby_target(
-        self, guild_id: int, channel_id: int | None, ping_role_id: int | None
-    ) -> None:
-        await self.set_setting(
-            f"{_LOBBY_TARGET_PREFIX}{guild_id}",
-            json.dumps({"channel_id": channel_id, "ping_role_id": ping_role_id}),
-        )
-
-    async def get_all_lobby_targets(self) -> dict[int, LobbyTarget]:
+    async def get_all_watch_rules(self) -> dict[int, dict[str, WatchRule]]:
         rows = await self._db.fetch(
-            "SELECT key, value FROM settings WHERE key LIKE $1", _LOBBY_TARGET_PREFIX + "%"
+            "SELECT key, value FROM settings WHERE key LIKE $1", _WATCH_RULES_PREFIX + "%"
         )
-        out: dict[int, LobbyTarget] = {}
+        out: dict[int, dict[str, WatchRule]] = {}
         for row in rows:
-            data = json.loads(row["value"])
-            gid = int(row["key"][len(_LOBBY_TARGET_PREFIX):])
-            out[gid] = LobbyTarget(
-                channel_id=data.get("channel_id"), ping_role_id=data.get("ping_role_id")
-            )
+            gid = int(row["key"][len(_WATCH_RULES_PREFIX):])
+            rules: dict[str, WatchRule] = {}
+            for item in json.loads(row["value"]):
+                tag = str(item["hashtag"])
+                rules[tag] = WatchRule(
+                    hashtag=tag,
+                    channel_id=int(item["channel_id"]),
+                    ping_role_id=(
+                        int(item["ping_role_id"]) if item.get("ping_role_id") else None
+                    ),
+                )
+            out[gid] = rules
         return out
+
+    # -- forum tag keywords (per channel): forum tag id -> words that apply it ------------
+
+    async def set_forum_tag_keywords(
+        self, channel_id: int, mapping: dict[int, tuple[str, ...]]
+    ) -> None:
+        """Replace a forum channel's whole tag→keywords map (drop a tag by omitting it)."""
+        payload = {str(tag_id): list(words) for tag_id, words in sorted(mapping.items()) if words}
+        await self.set_setting(f"{_FORUM_TAG_KEYWORDS_PREFIX}{channel_id}", json.dumps(payload))
+
+    async def get_all_forum_tag_keywords(self) -> dict[int, dict[int, tuple[str, ...]]]:
+        rows = await self._db.fetch(
+            "SELECT key, value FROM settings WHERE key LIKE $1", _FORUM_TAG_KEYWORDS_PREFIX + "%"
+        )
+        out: dict[int, dict[int, tuple[str, ...]]] = {}
+        for row in rows:
+            cid = int(row["key"][len(_FORUM_TAG_KEYWORDS_PREFIX):])
+            out[cid] = {
+                int(tag_id): tuple(str(w) for w in words)
+                for tag_id, words in json.loads(row["value"]).items()
+            }
+        return out
+
+    # -- per-guild thread-name date prefix toggle ----------------------------------------
+
+    async def set_date_prefix(self, guild_id: int, enabled: bool) -> None:
+        await self.set_setting(f"{_DATE_PREFIX_PREFIX}{guild_id}", "1" if enabled else "0")
+
+    async def get_all_date_prefix_guilds(self) -> set[int]:
+        """Guild ids with the date prefix switched on (off is stored, but needn't be carried)."""
+        rows = await self._db.fetch(
+            "SELECT key, value FROM settings WHERE key LIKE $1", _DATE_PREFIX_PREFIX + "%"
+        )
+        return {
+            int(row["key"][len(_DATE_PREFIX_PREFIX):])
+            for row in rows
+            if row["value"] == "1"
+        }
 
 
 def with_updates(binding: Binding, **changes) -> Binding:

@@ -24,8 +24,8 @@ log = logging.getLogger(__name__)
 class Resolved:
     host: str
     port: int
-    connect_password: str | None  # host.yaml password — to join the room
-    admin_password: str | None  # host.yaml server_password — for !admin login
+    connect_password: str | None  # host.yaml password - to join the room
+    admin_password: str | None  # host.yaml server_password - for !admin login
 
 
 class NotYetLive(RuntimeError):

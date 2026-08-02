@@ -1,6 +1,6 @@
 """Pytest fixtures.
 
-Integration tests need a Postgres reachable via DATABASE_URL (a DEDICATED test database — the
+Integration tests need a Postgres reachable via DATABASE_URL (a DEDICATED test database - the
 fixture TRUNCATEs tables around each test); they are skipped when DATABASE_URL is unset.
 """
 
