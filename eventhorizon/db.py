@@ -23,12 +23,15 @@ log = logging.getLogger(__name__)
 #                                      to apply to an auto-thread, keyed on words found in the lobby
 #                                      room's name/description (via /ap tags set)
 #   thread_date_prefix:<guild_id>   -> "1"/"0": prepend the room's UTC close date to the thread name
+#   announce_channel:<guild_id>     -> channel id: where new-room announcements (and their role
+#                                      pings) go instead of the thread itself; unset -> ping in-thread
 _PRIVILEGED_ROLES_PREFIX = "privileged_role_ids:"
 _GUILD_ADMINS_PREFIX = "guild_admins:"
 _ALLOWED_CHANNELS_PREFIX = "allowed_channel_ids:"
 _WATCH_RULES_PREFIX = "watch_rules:"
 _FORUM_TAG_KEYWORDS_PREFIX = "forum_tag_keywords:"
 _DATE_PREFIX_PREFIX = "thread_date_prefix:"
+_ANNOUNCE_CHANNEL_PREFIX = "announce_channel:"
 
 
 @dataclass(frozen=True)
@@ -93,9 +96,16 @@ class Binding:
     # The thread name the bot last set. Same idea as applied_tag_ids: the title is only re-synced
     # while it still matches this, so a human's rename is never overwritten.
     managed_title: str | None = None
-    # The bot's separate "the room is up" announcement, deleted and re-posted if the room URL
-    # changes (a regeneration). ``room_url`` above holds the URL it currently announces.
-    announce_message_id: int | None = None
+    # The bot's separate "the room is up" post inside the thread, deleted and re-posted if the room
+    # URL changes (a regeneration). ``room_url`` above holds the URL it currently announces.
+    room_up_message_id: int | None = None
+    # The role mentioned in the *thread's* maintained post, so the mention is re-rendered on every
+    # edit and can never be silently dropped. None when the guild announces elsewhere (or pings
+    # nobody) - the ping then lives in the announcement channel instead.
+    ping_role_id: int | None = None
+    # The guild announcement-channel entry for this room, edited when the name or closing time
+    # changes. None when no announcement channel is configured.
+    announcement_message_id: int | None = None
 
     @classmethod
     def from_row(cls, row: asyncpg.Record) -> "Binding":
@@ -119,7 +129,9 @@ class Binding:
             organizer_id=row["organizer_id"],
             applied_tag_ids=tuple(row["applied_tag_ids"] or ()),
             managed_title=row["managed_title"],
-            announce_message_id=row["announce_message_id"],
+            room_up_message_id=row["room_up_message_id"],
+            ping_role_id=row["ping_role_id"],
+            announcement_message_id=row["announcement_message_id"],
         )
 
 
@@ -144,7 +156,9 @@ CREATE TABLE IF NOT EXISTS thread_bindings (
     organizer_id         BIGINT,
     applied_tag_ids      BIGINT[],
     managed_title        TEXT,
-    announce_message_id  BIGINT,
+    room_up_message_id   BIGINT,
+    ping_role_id         BIGINT,
+    announcement_message_id BIGINT,
     created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -188,26 +202,18 @@ class BindingStore:
     async def _migrate(self) -> None:
         """Apply additive schema migrations for databases created by an older schema.
 
-        Fresh databases already get the full current schema from ``_SCHEMA``; these steps only
-        matter for databases created by an older schema.
+        **Deliberately empty while this is greenfield.** No deployed database exists yet, so every
+        schema change is made in ``_SCHEMA`` alone and a fresh database gets it whole. The hook (and
+        ``_add_column_if_missing``) stays for the first change made *after* there is real data:
+
+            await self._add_column_if_missing("thread_bindings", "new_column", "BIGINT")
+
+        Note the limit of that helper - it only ever *adds*. Changing an existing column's type or
+        default needs its own ALTER here; ``_SCHEMA`` alone will not touch a table that exists.
         """
-        # Phase 2 auto-thread bookkeeping (added after the initial release).
-        await self._add_column_if_missing(
-            "thread_bindings", "auto_created", "BOOLEAN NOT NULL DEFAULT FALSE"
-        )
-        await self._add_column_if_missing("thread_bindings", "managed_message_id", "BIGINT")
-        await self._add_column_if_missing("thread_bindings", "close_at", "BIGINT")
-        await self._add_column_if_missing("thread_bindings", "organizer_id", "BIGINT")
-        await self._add_column_if_missing("thread_bindings", "applied_tag_ids", "BIGINT[]")
-        await self._add_column_if_missing("thread_bindings", "managed_title", "TEXT")
-        await self._add_column_if_missing("thread_bindings", "announce_message_id", "BIGINT")
-        await self._db.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS thread_bindings_guild_lobby_room "
-            "ON thread_bindings (guild_id, lobby_room_id) WHERE lobby_room_id IS NOT NULL"
-        )
 
     async def _add_column_if_missing(self, table: str, column: str, decl: str) -> None:
-        """Idempotently add a column (for additive migrations).
+        """Idempotently add a column (for additive migrations; see ``_migrate``).
 
         Table/column/decl are internal constants, not user input - safe to interpolate.
         """
@@ -232,9 +238,10 @@ class BindingStore:
                 (thread_id, guild_id, source, lobby_room_id, room_url, slot_name,
                  host, port, server_password_enc, connect_password_enc, feed_mode, closed,
                  status, auto_created, managed_message_id, close_at, organizer_id,
-                 applied_tag_ids, managed_title, announce_message_id, updated_at)
+                 applied_tag_ids, managed_title, room_up_message_id, ping_role_id,
+                 announcement_message_id, updated_at)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                    $17, $18, $19, $20, now())
+                    $17, $18, $19, $20, $21, $22, now())
             ON CONFLICT (thread_id) DO UPDATE SET
                 guild_id             = EXCLUDED.guild_id,
                 source               = EXCLUDED.source,
@@ -254,7 +261,9 @@ class BindingStore:
                 organizer_id         = EXCLUDED.organizer_id,
                 applied_tag_ids      = EXCLUDED.applied_tag_ids,
                 managed_title        = EXCLUDED.managed_title,
-                announce_message_id  = EXCLUDED.announce_message_id,
+                room_up_message_id   = EXCLUDED.room_up_message_id,
+                ping_role_id         = EXCLUDED.ping_role_id,
+                announcement_message_id = EXCLUDED.announcement_message_id,
                 updated_at           = now()
             """,
             binding.thread_id,
@@ -276,7 +285,9 @@ class BindingStore:
             binding.organizer_id,
             list(binding.applied_tag_ids),
             binding.managed_title,
-            binding.announce_message_id,
+            binding.room_up_message_id,
+            binding.ping_role_id,
+            binding.announcement_message_id,
         )
 
     async def get(self, thread_id: int) -> Binding | None:
@@ -323,14 +334,22 @@ class BindingStore:
             title, thread_id,
         )
 
-    async def set_announcement(
+    async def set_room_up_post(
         self, thread_id: int, room_url: str | None, message_id: int | None
     ) -> None:
-        """Record the announced archipelago.gg room URL and the message announcing it."""
+        """Record the announced archipelago.gg room URL and the in-thread message announcing it."""
         await self._db.execute(
-            "UPDATE thread_bindings SET room_url = $1, announce_message_id = $2, "
+            "UPDATE thread_bindings SET room_url = $1, room_up_message_id = $2, "
             "updated_at = now() WHERE thread_id = $3",
             room_url, message_id, thread_id,
+        )
+
+    async def set_announcement_message(self, thread_id: int, message_id: int | None) -> None:
+        """Record this room's entry in the guild announcement channel."""
+        await self._db.execute(
+            "UPDATE thread_bindings SET announcement_message_id = $1, updated_at = now() "
+            "WHERE thread_id = $2",
+            message_id, thread_id,
         )
 
     async def delete(self, thread_id: int) -> bool:
@@ -509,6 +528,24 @@ class BindingStore:
                 for tag_id, words in json.loads(row["value"]).items()
             }
         return out
+
+    # -- per-guild announcement channel ---------------------------------------------------
+
+    async def set_announce_channel(self, guild_id: int, channel_id: int | None) -> None:
+        """Set (or, with None, clear) where new-room announcements go for a guild."""
+        await self.set_setting(
+            f"{_ANNOUNCE_CHANNEL_PREFIX}{guild_id}", str(channel_id) if channel_id else ""
+        )
+
+    async def get_all_announce_channels(self) -> dict[int, int]:
+        rows = await self._db.fetch(
+            "SELECT key, value FROM settings WHERE key LIKE $1", _ANNOUNCE_CHANNEL_PREFIX + "%"
+        )
+        return {
+            int(row["key"][len(_ANNOUNCE_CHANNEL_PREFIX):]): int(row["value"])
+            for row in rows
+            if row["value"]
+        }
 
     # -- per-guild thread-name date prefix toggle ----------------------------------------
 

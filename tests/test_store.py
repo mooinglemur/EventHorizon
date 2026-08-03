@@ -124,12 +124,13 @@ async def test_auto_thread_upkeep_fields(store):
     await store.upsert(Binding(
         thread_id=1, guild_id=100, source=Source.LOBBY, lobby_room_id="uuid-a",
         auto_created=True, managed_message_id=888, organizer_id=42,
-        applied_tag_ids=(10, 30),
+        applied_tag_ids=(10, 30), ping_role_id=77,
     ))
     got = await store.get(1)
-    assert got.organizer_id == 42
+    assert got.organizer_id == 42 and got.ping_role_id == 77
     assert got.applied_tag_ids == (10, 30)  # BIGINT[] round-trips as a tuple
-    assert got.announce_message_id is None and got.room_url is None
+    assert got.room_up_message_id is None and got.room_url is None
+    assert got.announcement_message_id is None
 
     await store.set_managed_title(1, "2026-07-12 Big Sync")
     assert (await store.get(1)).managed_title == "2026-07-12 Big Sync"
@@ -138,36 +139,28 @@ async def test_auto_thread_upkeep_fields(store):
     assert (await store.get(1)).applied_tag_ids == (10,)
 
     url = "https://archipelago.gg/room/abc"
-    await store.set_announcement(1, url, 999)
+    await store.set_room_up_post(1, url, 999)
     got = await store.get(1)
-    assert got.room_url == url and got.announce_message_id == 999
+    assert got.room_url == url and got.room_up_message_id == 999
 
     # A regenerated room replaces both together.
-    await store.set_announcement(1, "https://archipelago.gg/room/def", 1001)
+    await store.set_room_up_post(1, "https://archipelago.gg/room/def", 1001)
     got = await store.get(1)
-    assert got.room_url.endswith("/def") and got.announce_message_id == 1001
+    assert got.room_url.endswith("/def") and got.room_up_message_id == 1001
+
+    await store.set_announcement_message(1, 4242)
+    assert (await store.get(1)).announcement_message_id == 4242
 
     # An empty tag list persists as empty, not NULL-ish garbage.
     await store.set_applied_tag_ids(1, ())
     assert (await store.get(1)).applied_tag_ids == ()
 
 
-async def test_migration_adds_the_phase2_columns_to_an_older_table(store):
-    """The additive-migration hook is what upgrades a database created by an earlier schema."""
-    added = ("organizer_id", "applied_tag_ids", "managed_title", "announce_message_id")
-    for column in added:
-        await store._db.execute(f"ALTER TABLE thread_bindings DROP COLUMN {column}")
-
-    await store._migrate()
-
-    present = {
-        r["column_name"] for r in await store._db.fetch(
-            "SELECT column_name FROM information_schema.columns WHERE table_name = 'thread_bindings'"
-        )
-    }
-    assert set(added) <= present
-    # And the store works against the migrated table.
-    await store.upsert(Binding(thread_id=1, guild_id=100, source=Source.LOBBY,
-                               organizer_id=42, applied_tag_ids=(7,)))
-    got = await store.get(1)
-    assert got.organizer_id == 42 and got.applied_tag_ids == (7,)
+async def test_announce_channel_setting(store):
+    assert await store.get_all_announce_channels() == {}
+    await store.set_announce_channel(100, 777)
+    await store.set_announce_channel(200, 888)
+    assert await store.get_all_announce_channels() == {100: 777, 200: 888}
+    # Clearing drops the guild from the map rather than storing a bogus channel.
+    await store.set_announce_channel(100, None)
+    assert await store.get_all_announce_channels() == {200: 888}

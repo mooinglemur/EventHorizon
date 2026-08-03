@@ -1,4 +1,5 @@
 import functools
+import re
 
 from eventhorizon.db import WatchRule
 from eventhorizon.lobby_api import LobbyOpenRoom
@@ -7,6 +8,8 @@ from eventhorizon.lobby_post import (
     match_forum_tags,
     parse_keywords,
     reconcile_tags,
+    render_announcement,
+    render_description,
     render_room_announcement,
     render_thread_title,
     select_watch_rule,
@@ -219,3 +222,114 @@ def test_match_forum_tags_returns_nothing_without_a_hit():
 def test_match_forum_tags_respects_discords_five_tag_cap():
     keywords = {i: ("sync",) for i in range(1, 9)}
     assert match_forum_tags(keywords, _room()) == [1, 2, 3, 4, 5]
+
+
+# -- announcement-channel entry ----------------------------------------
+
+
+def test_announcement_is_one_compact_line():
+    body = render_announcement(_room(), guild_id=55, thread_id=1234, ping_role_id=77)
+    assert body == (
+        "[Big Sync](<https://discord.com/channels/55/1234>) <t:1783832340:R> <@&77>"
+    )
+
+
+def test_announcement_without_a_role_has_no_mention():
+    body = render_announcement(_room(), guild_id=55, thread_id=1234)
+    assert body == "[Big Sync](<https://discord.com/channels/55/1234>) <t:1783832340:R>"
+
+
+def test_announcement_without_a_close_date_has_no_time():
+    body = render_announcement(_room(close_date=None), guild_id=55, thread_id=1234, ping_role_id=77)
+    assert body == "[Big Sync](<https://discord.com/channels/55/1234>) <@&77>"
+
+
+def test_announcement_names_an_unnamed_room():
+    assert "[Archipelago lobby room]" in render_announcement(
+        _room(name=None), guild_id=55, thread_id=1234
+    )
+
+
+def test_post_carries_the_ping_role_so_edits_cannot_drop_it():
+    # The mention lives in the rendered body, not just the creation-time prefix.
+    body = render_lobby_post(_room(), closed=False, ping_role_id=77)
+    assert body.startswith("<@&77>\n")
+    assert "<@&77>" not in render_lobby_post(_room(), closed=False)
+
+
+# -- untrusted room text ------------------------------------------------
+
+EVIL = "@everyone free stuff"
+FORGED_LINK = "x](https://evil.example) [y"
+
+
+def test_a_room_name_cannot_ping_from_the_post():
+    body = render_lobby_post(_room(name=EVIL), closed=False)
+    assert "@everyone" not in body            # zero-width space breaks the mention
+    assert "@​everyone" in body
+
+
+def test_a_room_name_cannot_ping_from_the_announcement():
+    body = render_announcement(_room(name=EVIL), guild_id=55, thread_id=1)
+    assert "@everyone" not in body
+
+
+def test_a_room_name_cannot_forge_a_link_in_the_announcement():
+    # The whole point of escaping brackets: without it this breaks out of [name](<url>).
+    body = render_announcement(_room(name=FORGED_LINK), guild_id=55, thread_id=1)
+    assert "\\[" in body and "\\]" in body
+    # With escaped characters dropped, exactly one live `](` remains - the bot's own link.
+    assert re.sub(r"\\.", "", body).count("](") == 1
+    assert "](<https://discord.com/channels/55/1>)" in body
+
+
+def test_a_room_name_carries_no_markdown():
+    body = render_lobby_post(_room(name="**bold** `code` ~~strike~~"), closed=False)
+    for raw in ("**bold**", "`code`", "~~strike~~"):
+        assert raw not in body
+    assert "\\*\\*bold\\*\\*" in body
+
+
+def test_the_bots_own_mentions_still_work():
+    # Escaping is applied to the untrusted name, not to the whole post.
+    body = render_lobby_post(_room(name=EVIL), closed=False, organizer_id=42, ping_role_id=77)
+    assert body.startswith("<@&77>\n")
+    assert "Organizer: <@42>" in body
+
+
+# -- description --------------------------------------------------------
+
+
+def test_description_is_quoted_at_the_end_of_the_post():
+    body = render_lobby_post(_room(description="Join us!"), closed=False)
+    assert body.endswith(">>> Join us!")
+
+
+def test_description_keeps_markdown_including_links():
+    md = "**Rules** and a [guide](https://example.test/guide)"
+    body = render_lobby_post(_room(description=md), closed=False)
+    assert md in body
+
+
+def test_description_cannot_ping():
+    body = render_lobby_post(_room(description="ping @everyone and <@&123456789012345678>"),
+                             closed=False)
+    assert "@everyone" not in body
+    assert "<@&123456789012345678>" not in body
+
+
+def test_a_long_description_is_trimmed():
+    body = render_description("x" * 900)
+    assert body.startswith(">>> ")
+    assert body.endswith("…")
+    assert len(body) < 600
+
+
+def test_an_empty_description_adds_nothing():
+    assert render_description(None) == "" and render_description("   ") == ""
+    assert ">>>" not in render_lobby_post(_room(description=None), closed=False)
+
+
+def test_thread_names_are_not_escaped():
+    # A thread's name is plain text to Discord; escaping would show the backslashes.
+    assert render_thread_title(_room(name="**Big** Sync"), date_prefix=False) == "**Big** Sync"

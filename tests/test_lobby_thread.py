@@ -114,18 +114,42 @@ async def bot():
     bot.store.upsert = AsyncMock()
     bot.store.set_managed_post = AsyncMock()
     bot.store.set_applied_tag_ids = AsyncMock()
-    bot.store.set_announcement = AsyncMock()
+    bot.store.set_room_up_post = AsyncMock()
+    bot.store.set_announcement_message = AsyncMock()
     bot.store.set_managed_title = AsyncMock()
     yield bot
     await bot.lobby.close()
     await bot.resolver.close()
 
 
-async def _run(bot, channel, room=None, **rule_kw):
+ANNOUNCE = 777
+
+
+def _text_channel(channel_id=ANNOUNCE):
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id = channel_id
+    channel.mention = f"<#{channel_id}>"
+    channel.send = AsyncMock(return_value=_message(4242))
+    return channel
+
+
+def _role(role_id=77):
+    role = MagicMock(spec=discord.Role)
+    role.id = role_id
+    role.mention = f"<@&{role_id}>"
+    return role
+
+
+async def _run(bot, channel, room=None, announce=None, **rule_kw):
     room = room or _room()
     bot.watch_rules = {GUILD: {"mclabsync": WatchRule("mclabsync", FORUM, **rule_kw)}}
+    extra = {announce.id: announce} if announce is not None else {}
+    if announce is not None:
+        bot.announce_channels = {GUILD: announce.id}
     bot.get_channel = MagicMock(
-        side_effect=lambda cid: channel if cid == channel.id else channel.create_thread.return_value.thread
+        side_effect=lambda cid: extra.get(cid) or (
+            channel if cid == channel.id else channel.create_thread.return_value.thread
+        )
     )
     return await bot._open_or_adopt_lobby_thread(_event(room), room)
 
@@ -327,7 +351,7 @@ async def test_room_url_is_announced_and_folded_into_the_post(bot):
     # The post carries it too - no second pinned message.
     edited = thread.fetch_message.return_value.edit.await_args.kwargs["content"]
     assert f"<{url}>" in edited
-    bot.store.set_announcement.assert_awaited_once_with(1234, url, 999)
+    bot.store.set_room_up_post.assert_awaited_once_with(1234, url, 999)
 
 
 async def test_unchanged_room_url_is_not_re_announced(bot):
@@ -343,7 +367,7 @@ async def test_a_regenerated_room_replaces_the_old_announcement(bot):
     old = _message(999)
     thread.fetch_message = AsyncMock(return_value=old)
     thread.send = AsyncMock(return_value=_message(1001))
-    binding = _bound(room_url="https://archipelago.gg/room/old1", announce_message_id=999)
+    binding = _bound(room_url="https://archipelago.gg/room/old1", room_up_message_id=999)
     new_url = "https://archipelago.gg/room/new2"
 
     bot.get_channel = MagicMock(return_value=thread)
@@ -353,7 +377,7 @@ async def test_a_regenerated_room_replaces_the_old_announcement(bot):
     )
     old.delete.assert_awaited_once()          # exactly one announcement survives
     assert new_url in thread.send.await_args.args[0]
-    bot.store.set_announcement.assert_awaited_once_with(1234, new_url, 1001)
+    bot.store.set_room_up_post.assert_awaited_once_with(1234, new_url, 1001)
 
 
 async def test_no_announcement_without_a_room_url(bot):
@@ -492,3 +516,152 @@ async def test_a_failed_thread_create_writes_no_binding(bot):
     channel.create_thread = AsyncMock(side_effect=discord.HTTPException(MagicMock(), "nope"))
     await _run(bot, channel)
     bot.store.upsert.assert_not_awaited()
+
+
+# -- announcement channel + ping routing -------------------------------
+
+
+async def test_ping_moves_to_the_announcement_channel(bot):
+    channel, announce = _forum_channel(), _text_channel()
+    role = _role()
+    channel.guild.get_role.return_value = role
+    assert await _run(bot, channel, announce=announce, ping_role_id=77) is True
+
+    # The thread post carries no role mention - the ping happened in the announcement channel.
+    content = channel.create_thread.await_args.kwargs["content"]
+    assert "<@&77>" not in content
+    announce.send.assert_awaited_once()
+    body = announce.send.await_args.args[0]
+    assert body == (
+        "[Big Sync](<https://discord.com/channels/55/1234>) <t:1783832340:R> <@&77>"
+    )
+    assert announce.send.await_args.kwargs["allowed_mentions"].roles == [role]
+
+    binding = bot.store.upsert.await_args.args[0]
+    assert binding.ping_role_id is None          # nothing to re-render in the thread
+    assert binding.announcement_message_id == 4242
+
+
+async def test_without_an_announcement_channel_the_thread_keeps_the_ping(bot):
+    channel = _forum_channel()
+    channel.guild.get_role.return_value = _role()
+    await _run(bot, channel, ping_role_id=77)
+    assert "<@&77>" in channel.create_thread.await_args.kwargs["content"]
+    binding = bot.store.upsert.await_args.args[0]
+    assert binding.ping_role_id == 77            # persisted so edits can re-render it
+    assert binding.announcement_message_id is None
+
+
+async def test_an_unusable_announcement_channel_falls_back_to_the_thread(bot):
+    channel = _forum_channel()
+    channel.guild.get_role.return_value = _role()
+    bot.announce_channels = {GUILD: 999}         # points at nothing resolvable
+    await _run(bot, channel, ping_role_id=77)
+    # The notification still goes out, in the thread, rather than being silently dropped.
+    assert "<@&77>" in channel.create_thread.await_args.kwargs["content"]
+    assert bot.store.upsert.await_args.args[0].ping_role_id == 77
+
+
+async def test_the_thread_ping_survives_a_post_edit(bot):
+    """Regression: the maintained post is re-rendered on every room change."""
+    thread = _thread()
+    thread.name = "Big Sync"
+    thread.send = AsyncMock()
+    binding = _bound(ping_role_id=77)
+    await _refresh(bot, binding, _room(name="Bigger Sync"), thread)
+    edited = thread.fetch_message.return_value.edit.await_args.kwargs["content"]
+    assert edited.startswith("<@&77>\n")
+    # ...but editing must never re-notify.
+    assert thread.fetch_message.return_value.edit.await_args.kwargs["allowed_mentions"].roles is False
+
+
+async def test_the_announcement_is_edited_when_the_room_changes(bot):
+    announce = _text_channel()
+    existing = _message(4242)
+    existing.content = "stale"
+    announce.fetch_message = AsyncMock(return_value=existing)
+    bot.announce_channels = {GUILD: ANNOUNCE}
+    bot.watch_rules = {GUILD: {"mclabsync": WatchRule("mclabsync", FORUM, 77)}}
+
+    thread = _thread()
+    thread.name = "Big Sync"
+    thread.send = AsyncMock()
+    bot.get_channel = MagicMock(side_effect=lambda cid: announce if cid == ANNOUNCE else thread)
+    thread.fetch_message = AsyncMock(return_value=_message())
+    binding = _bound(announcement_message_id=4242)
+    await bot._refresh_lobby_thread(
+        _event(_room(name="Bigger Sync"), kind="updated"), _room(name="Bigger Sync"),
+        closed=False, binding=binding,
+    )
+    existing.edit.assert_awaited_once()
+    body = existing.edit.await_args.kwargs["content"]
+    assert body.startswith("[Bigger Sync](<https://discord.com/channels/55/1234>)")
+    assert "<@&77>" in body                       # the mention is kept on the edit
+    announce.send.assert_not_awaited()            # edited in place, never re-posted
+
+
+async def test_an_unchanged_announcement_is_not_edited(bot):
+    announce = _text_channel()
+    existing = _message(4242)
+    existing.content = (
+        "[Big Sync](<https://discord.com/channels/55/1234>) <t:1783832340:R> <@&77>"
+    )
+    announce.fetch_message = AsyncMock(return_value=existing)
+    bot.announce_channels = {GUILD: ANNOUNCE}
+    bot.watch_rules = {GUILD: {"mclabsync": WatchRule("mclabsync", FORUM, 77)}}
+
+    thread = _thread()
+    thread.name = "Big Sync"
+    thread.send = AsyncMock()
+    bot.get_channel = MagicMock(side_effect=lambda cid: announce if cid == ANNOUNCE else thread)
+    thread.fetch_message = AsyncMock(return_value=_message())
+    await bot._refresh_lobby_thread(
+        _event(_room(), kind="updated"), _room(), closed=False,
+        binding=_bound(announcement_message_id=4242),
+    )
+    existing.edit.assert_not_awaited()
+
+
+async def test_a_room_that_was_never_announced_is_not_chased(bot):
+    announce = _text_channel()
+    bot.announce_channels = {GUILD: ANNOUNCE}
+    thread = _thread()
+    thread.name = "Big Sync"
+    thread.send = AsyncMock()
+    bot.get_channel = MagicMock(side_effect=lambda cid: announce if cid == ANNOUNCE else thread)
+    thread.fetch_message = AsyncMock(return_value=_message())
+    await bot._refresh_lobby_thread(
+        _event(_room(), kind="updated"), _room(), closed=False, binding=_bound(),
+    )
+    announce.fetch_message.assert_not_called()
+
+
+
+async def test_the_client_never_pings_everyone_by_default(bot):
+    """discord.py's per-message default is the unsafe one: an AllowedMentions built without
+    `everyone=` leaves a *truthy* sentinel, so @everyone in untrusted text would notify."""
+    assert bot.allowed_mentions.to_dict() == {"parse": []}
+    # And the thread post's own opt-in doesn't reopen it.
+    channel = _forum_channel()
+    channel.guild.get_role.return_value = _role()
+    await _run(bot, channel, ping_role_id=77)
+    allowed = channel.create_thread.await_args.kwargs["allowed_mentions"]
+    assert allowed.everyone is False
+    assert "everyone" not in allowed.to_dict()["parse"]
+
+
+async def test_a_hostile_room_name_reaches_discord_defused(bot):
+    channel = _forum_channel()
+    await _run(bot, channel, room=_room(name="@everyone free stuff"))
+    content = channel.create_thread.await_args.kwargs["content"]
+    assert "@everyone" not in content
+    # The thread's *name* is plain text to Discord, so it is passed through unescaped.
+    assert channel.create_thread.await_args.kwargs["name"] == "@everyone free stuff"
+
+
+async def test_relayed_room_chat_cannot_ping(bot):
+    thread = _thread()
+    thread.send = AsyncMock()
+    bot.get_channel = MagicMock(return_value=thread)
+    await bot._relay_to_thread(1234, "player says @everyone hi")
+    assert "@everyone" not in thread.send.await_args.args[0]

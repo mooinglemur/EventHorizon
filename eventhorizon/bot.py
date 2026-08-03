@@ -8,6 +8,7 @@ from dataclasses import replace
 import discord
 from discord import app_commands
 from discord.ext import commands
+from discord.utils import escape_mentions
 
 from .archipelago.resolver import Resolver
 from .archipelago.supervisor import Supervisor
@@ -17,6 +18,7 @@ from .db import Binding, BindingStore, Source, Status, WatchRule
 from .lobby_api import LobbyClient, LobbyOpenRoom
 from .lobby_post import (
     match_forum_tags,
+    render_announcement,
     reconcile_tags,
     render_lobby_post,
     render_room_announcement,
@@ -32,7 +34,15 @@ class EventHorizonBot(commands.Bot):
     def __init__(self, config: Config) -> None:
         intents = discord.Intents.default()
         intents.message_content = True  # needed to read posts for auto-detect
-        super().__init__(command_prefix=commands.when_mentioned, intents=intents)
+        super().__init__(
+            command_prefix=commands.when_mentioned,
+            intents=intents,
+            # Nothing the bot posts pings anyone unless that message opts in explicitly. Much of
+            # what it relays is untrusted - lobby room names and descriptions, Archipelago chat -
+            # and discord.py's per-message default is the opposite: an AllowedMentions built
+            # without `everyone=` leaves it as a *truthy* sentinel, i.e. @everyone would notify.
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
         self.config = config
         self.secrets = SecretBox(config.fernet_key)
@@ -47,6 +57,8 @@ class EventHorizonBot(commands.Bot):
         # Per forum channel: Discord forum tag id -> keywords that apply it to an auto-thread.
         self.forum_tag_keywords: dict[int, dict[int, tuple[str, ...]]] = {}
         self.date_prefix_guilds: set[int] = set()             # guilds prefixing thread names w/ date
+        # Where a guild announces new rooms (and pings). Unset -> the ping happens in the thread.
+        self.announce_channels: dict[int, int] = {}
         self.lobby = LobbyClient(config.lobby_api_base, config.lobby_api_key)
         self.resolver = Resolver(self.lobby, self.secrets)
         self.supervisor = Supervisor(
@@ -149,6 +161,7 @@ class EventHorizonBot(commands.Bot):
         self.watch_rules = await self.store.get_all_watch_rules()
         self.forum_tag_keywords = await self.store.get_all_forum_tag_keywords()
         self.date_prefix_guilds = await self.store.get_all_date_prefix_guilds()
+        self.announce_channels = await self.store.get_all_announce_channels()
 
     def is_super_admin(self, member: discord.abc.User) -> bool:
         """True for the (optional) global super-admins (AP_SUPER_ADMIN_IDS)."""
@@ -247,6 +260,13 @@ class EventHorizonBot(commands.Bot):
             mapping.pop(tag_id, None)
         self.forum_tag_keywords[channel_id] = mapping
         await self.store.set_forum_tag_keywords(channel_id, mapping)
+
+    async def set_announce_channel(self, guild_id: int, channel_id: int | None) -> None:
+        if channel_id:
+            self.announce_channels[guild_id] = channel_id
+        else:
+            self.announce_channels.pop(guild_id, None)
+        await self.store.set_announce_channel(guild_id, channel_id)
 
     async def set_date_prefix(self, guild_id: int, enabled: bool) -> None:
         if enabled:
@@ -357,12 +377,16 @@ class EventHorizonBot(commands.Bot):
             )
             return False
         role = channel.guild.get_role(rule.ping_role_id) if rule.ping_role_id else None
+        # One ping, one place. With an announcement channel configured the ping rides on the
+        # announcement instead of the thread post, so people aren't notified twice for one room.
+        announce_to = self._announce_channel_for(event.guild_id)
+        thread_role = None if announce_to is not None else role
         tags = self._forum_tags_for(channel, room)
         title = render_thread_title(
             room, date_prefix=event.guild_id in self.date_prefix_guilds
         )
         thread_id, message_id = await self._create_lobby_thread(
-            channel, room, role, organizer, tags, title
+            channel, room, thread_role, organizer, tags, title
         )
         if thread_id is None:
             return True
@@ -378,15 +402,96 @@ class EventHorizonBot(commands.Bot):
             organizer_id=organizer.id,
             applied_tag_ids=tuple(t.id for t in tags),
             managed_title=title,
+            ping_role_id=thread_role.id if thread_role else None,
         )
+        if announce_to is not None:
+            binding.announcement_message_id = await self._post_announcement(
+                announce_to, binding, room, role
+            )
         await self.store.upsert(binding)
         log.info(
             "lobby watch [guild %s]: opened thread %s in channel %s for room %s (#%s)",
             event.guild_id, thread_id, rule.channel_id, event.room_id, rule.hashtag,
         )
         # A room already carrying its archipelago.gg link gets announced right away.
-        await self._sync_room_announcement(binding, room)
+        await self._sync_room_up_post(binding, room)
         return True
+
+    def _announce_channel_for(self, guild_id: int) -> "discord.TextChannel | None":
+        """The guild's announcement channel, or None if unset or currently unusable.
+
+        Resolved *before* the thread is created so an unusable channel degrades to the in-thread
+        ping rather than dropping the notification entirely. Announcement (news) channels are
+        TextChannels in discord.py, so both kinds pass this check.
+        """
+        channel_id = self.announce_channels.get(guild_id)
+        if channel_id is None:
+            return None
+        channel = self.get_channel(channel_id)
+        if not isinstance(channel, discord.TextChannel):
+            log.warning(
+                "lobby watch [guild %s]: announcement channel %s missing or not a text channel; "
+                "falling back to pinging in the thread",
+                guild_id, channel_id,
+            )
+            return None
+        return channel
+
+    async def _post_announcement(
+        self,
+        channel: discord.TextChannel,
+        binding: Binding,
+        room: LobbyOpenRoom,
+        role: discord.Role | None,
+    ) -> int | None:
+        body = render_announcement(
+            room,
+            guild_id=binding.guild_id,
+            thread_id=binding.thread_id,
+            ping_role_id=role.id if role else None,
+        )
+        allowed = (
+            discord.AllowedMentions(everyone=False, roles=[role])
+            if role
+            else discord.AllowedMentions.none()
+        )
+        try:
+            message = await channel.send(body, allowed_mentions=allowed)
+        except discord.HTTPException as exc:
+            log.warning(
+                "lobby watch: could not announce room %s in channel %s: %s",
+                room.id, channel.id, exc,
+            )
+            return None
+        log.info("lobby watch: announced room %s in channel %s", room.id, channel.id)
+        return message.id
+
+    async def _sync_announcement(
+        self, binding: Binding, room: LobbyOpenRoom, ping_role_id: int | None
+    ) -> None:
+        """Keep the announcement-channel entry current (its name and relative closing time).
+
+        Edited in place rather than re-posted, so the feed keeps one entry per room and nobody is
+        re-notified. Only reachable for rooms that were announced in the first place.
+        """
+        if binding.announcement_message_id is None:
+            return
+        channel = self._announce_channel_for(binding.guild_id)
+        if channel is None:
+            return
+        body = render_announcement(
+            room,
+            guild_id=binding.guild_id,
+            thread_id=binding.thread_id,
+            ping_role_id=ping_role_id,
+        )
+        try:
+            message = await channel.fetch_message(binding.announcement_message_id)
+            if message.content != body:
+                await message.edit(content=body, allowed_mentions=discord.AllowedMentions.none())
+                log.info("lobby watch: updated the announcement for room %s", room.id)
+        except discord.HTTPException as exc:
+            log.warning("lobby watch: could not update the announcement for %s: %s", room.id, exc)
 
     async def _create_lobby_thread(
         self,
@@ -406,7 +511,7 @@ class EventHorizonBot(commands.Bot):
         )
         content = f"{role.mention}\n{body}" if role else body
         allowed = discord.AllowedMentions(
-            roles=[role] if role else False, users=[organizer]
+            everyone=False, roles=[role] if role else False, users=[organizer]
         )
         try:
             if isinstance(channel, discord.ForumChannel):
@@ -470,7 +575,7 @@ class EventHorizonBot(commands.Bot):
         closed: bool,
         binding: Binding | None = None,
     ) -> None:
-        """Bring a tracked thread back in line with the room: post, forum tags, room announcement."""
+        """Bring a tracked thread back in line with the room: post, title, tags, announcements."""
         if binding is None:
             binding = await self.store.get_by_lobby_room(event.guild_id, event.room_id)
         if binding is None or not binding.auto_created or binding.managed_message_id is None:
@@ -480,6 +585,8 @@ class EventHorizonBot(commands.Bot):
             closed=closed,
             lobby_base_url=self.config.lobby_api_base,
             organizer_id=binding.organizer_id,
+            # Re-rendered from the binding every time, so the ping can never be edited away.
+            ping_role_id=binding.ping_role_id,
         )
         if await self._edit_managed_post(binding, body):
             await self.store.set_managed_post(
@@ -490,7 +597,11 @@ class EventHorizonBot(commands.Bot):
         if not closed:
             await self._sync_thread_title(binding, room)
             await self._sync_forum_tags(binding, room)
-            await self._sync_room_announcement(binding, room)
+            await self._sync_room_up_post(binding, room)
+            rule = self._rule_for(event.guild_id, event.matched)
+            await self._sync_announcement(
+                binding, room, rule.ping_role_id if rule else None
+            )
 
     async def _sync_thread_title(self, binding: Binding, room: LobbyOpenRoom) -> None:
         """Keep the thread name in step with the room - unless someone has renamed it by hand.
@@ -556,7 +667,7 @@ class EventHorizonBot(commands.Bot):
             binding.applied_tag_ids = tuple(desired)
             await self.store.set_applied_tag_ids(binding.thread_id, binding.applied_tag_ids)
 
-    async def _sync_room_announcement(self, binding: Binding, room: LobbyOpenRoom) -> None:
+    async def _sync_room_up_post(self, binding: Binding, room: LobbyOpenRoom) -> None:
         """Announce the archipelago.gg room, re-announcing if its URL changed (a regeneration).
 
         The maintained post already carries the URL, so the announcement exists purely to land in
@@ -569,14 +680,14 @@ class EventHorizonBot(commands.Bot):
         )
         if not isinstance(thread, discord.Thread):
             return
-        if binding.announce_message_id is not None:
+        if binding.room_up_message_id is not None:
             try:
-                old = await thread.fetch_message(binding.announce_message_id)
+                old = await thread.fetch_message(binding.room_up_message_id)
                 await old.delete()
             except discord.HTTPException as exc:
                 log.debug("lobby watch: old announcement in %s not removed: %s", thread.id, exc)
         allowed = (
-            discord.AllowedMentions(users=True) if binding.organizer_id
+            discord.AllowedMentions(everyone=False, users=True) if binding.organizer_id
             else discord.AllowedMentions.none()
         )
         try:
@@ -586,8 +697,8 @@ class EventHorizonBot(commands.Bot):
         except discord.HTTPException as exc:
             log.warning("lobby watch: could not announce the room in %s: %s", thread.id, exc)
             return
-        binding.room_url, binding.announce_message_id = room.room_url, message.id
-        await self.store.set_announcement(binding.thread_id, room.room_url, message.id)
+        binding.room_url, binding.room_up_message_id = room.room_url, message.id
+        await self.store.set_room_up_post(binding.thread_id, room.room_url, message.id)
         log.info(
             "lobby watch: announced room %s in thread %s (%s)",
             room.id, thread.id, room.room_url,
@@ -661,12 +772,16 @@ class EventHorizonBot(commands.Bot):
     # -- helpers ----------------------------------------------------------
 
     async def _relay_to_thread(self, thread_id: int, text: str) -> None:
-        """Post a room's relayed output into its Discord thread."""
+        """Post a room's relayed output into its Discord thread.
+
+        Relayed text is whatever players typed in the Archipelago room - untrusted, so mentions are
+        defused here as well as blocked by the client-wide AllowedMentions.
+        """
         channel = self.get_channel(thread_id) or await self._safe_fetch_channel(thread_id)
         if channel is None:
             return
         try:
-            await channel.send(_truncate(text))
+            await channel.send(escape_mentions(_truncate(text)))
         except discord.HTTPException as exc:
             log.debug("relay to thread %s failed: %s", thread_id, exc)
 

@@ -81,6 +81,40 @@ async def _require_thread(interaction: discord.Interaction) -> discord.Thread | 
     return channel
 
 
+def _channel_allowlist_warning(bot, guild_id: int | None, channel) -> str:
+    """Warn when auto-threads would land somewhere ``/ap`` is switched off.
+
+    The watcher opens threads wherever a watch rule points and never consults the ``/ap`` channel
+    allowlist - the two settings answer different questions ("where do auto-threads go" vs "where
+    may people run ``/ap``"), and keeping them independent is deliberate. But a rule aimed outside a
+    *non-empty* allowlist yields bot-managed threads in which every ``/ap`` command is refused,
+    which is almost never intended. Uses the same predicate as the refusal itself, so the warning
+    can't drift from the behaviour. Empty allowlist == unrestricted == no warning.
+    """
+    if bot.is_channel_allowed(guild_id, channel.id):
+        return ""
+    return (
+        f"\n\n⚠️ `/ap` isn't enabled in {channel.mention}, so commands like `/ap slot` and "
+        f"`/ap release` will be refused in the threads opened there. A bot admin can allow it "
+        f"with `/ap access channel_add`."
+    )
+
+
+def stranded_watch_rules(bot, guild_id: int | None) -> list:
+    """Watch rules whose destination channel is outside a non-empty ``/ap`` allowlist.
+
+    "Stranded" because the watcher will still open threads there - they just end up somewhere no
+    one can run `/ap`. Sorted by hashtag for a stable listing. See ``_channel_allowlist_warning``
+    for why the two settings are independent in the first place.
+    """
+    rules = bot.watch_rules.get(guild_id) or {}
+    return [
+        rule
+        for _, rule in sorted(rules.items())
+        if not bot.is_channel_allowed(guild_id, rule.channel_id)
+    ]
+
+
 class PasswordModal(discord.ui.Modal, title="Set room passwords"):
     """Private popup for the room's two Archipelago passwords (never shown in the channel):
 
@@ -644,6 +678,15 @@ class APCog(commands.Cog):
             if not remaining
             else ""
         )
+        # The mirror of the /ap watch add warning: this removal can strand watch rules that were
+        # fine a moment ago. Computed after the removal, so it reflects the new allowlist.
+        stranded = stranded_watch_rules(self.bot, interaction.guild_id)
+        if stranded:
+            listed = ", ".join(f"`#{r.hashtag}` -> <#{r.channel_id}>" for r in stranded)
+            note += (
+                f"\n\n⚠️ These watched hashtags now open threads where `/ap` is refused: {listed}. "
+                "Re-allow the channel, or point the hashtag elsewhere with `/ap watch add`."
+            )
         await interaction.response.send_message(
             f"`/ap` is no longer allowed in {channel.mention}.{note}", ephemeral=True
         )
@@ -703,7 +746,8 @@ class APCog(commands.Cog):
         ping = f" Pings {ping_role.mention}." if ping_role else ""
         await interaction.response.send_message(
             f"Watching `#{tag}` -> {channel.mention}.{ping} "
-            "Open lobby rooms with that hashtag are checked about once a minute.",
+            "Open lobby rooms with that hashtag are checked about once a minute."
+            + _channel_allowlist_warning(self.bot, interaction.guild_id, channel),
             ephemeral=True,
         )
 
@@ -750,6 +794,27 @@ class APCog(commands.Cog):
         await interaction.response.send_message(msg, ephemeral=True)
 
     @watch.command(
+        name="announce",
+        description="Announce new rooms (and ping) in one channel instead of the thread (admins).",
+    )
+    @app_commands.describe(
+        channel="Announcement or text channel for new-room posts; omit to go back to in-thread pings"
+    )
+    async def watch_announce(
+        self, interaction: discord.Interaction, channel: discord.TextChannel | None = None
+    ) -> None:
+        if not await self._require_guild_admin(interaction):
+            return
+        await self.bot.set_announce_channel(interaction.guild_id, channel.id if channel else None)
+        await interaction.response.send_message(
+            f"New tracked rooms will be announced in {channel.mention}, with the hashtag's role "
+            "pinged there instead of in the thread."
+            if channel
+            else "New tracked rooms will be announced in their own thread, pinging there.",
+            ephemeral=True,
+        )
+
+    @watch.command(
         name="date_prefix",
         description="Prefix auto-thread names with the room's UTC close date (admins only).",
     )
@@ -772,22 +837,36 @@ class APCog(commands.Cog):
             await interaction.response.send_message("Run this in a server.", ephemeral=True)
             return
         rules = self.bot.watch_rules.get(interaction.guild_id) or {}
+        stranded = {r.hashtag for r in stranded_watch_rules(self.bot, interaction.guild_id)}
         if rules:
             lines = []
             for tag, rule in sorted(rules.items()):
                 ping = f" - pings <@&{rule.ping_role_id}>" if rule.ping_role_id else ""
-                lines.append(f"`#{tag}` -> <#{rule.channel_id}>{ping}")
+                mark = " ⚠️" if tag in stranded else ""
+                lines.append(f"`#{tag}` -> <#{rule.channel_id}>{ping}{mark}")
             body = "\n".join(lines)
             status = "✅ **active** - polling for these hashtags."
         else:
             body = "(none - add one with `/ap watch add`)"
             status = "⏸️ **inactive** - no hashtags watched."
+        # A one-shot warning at config time scrolls away; the mismatch is worth showing every time.
+        footnote = (
+            "\n⚠️ = threads open in a channel where `/ap` is refused "
+            "(`/ap access channel_add` to fix)."
+            if stranded
+            else ""
+        )
         prefix_on = interaction.guild_id in self.bot.date_prefix_guilds
+        announce_id = self.bot.announce_channels.get(interaction.guild_id)
+        announce = (
+            f"<#{announce_id}>" if announce_id else "(none - roles are pinged in the thread)"
+        )
         await interaction.response.send_message(
             f"**Lobby watch (this server)**\n"
             f"{body}\n"
+            f"Announcement channel: {announce}\n"
             f"Thread-name date prefix: {'on' if prefix_on else 'off'}\n"
-            f"{status}",
+            f"{status}{footnote}",
             ephemeral=True,
         )
 

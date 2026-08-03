@@ -108,9 +108,17 @@ Lobby hashtag watch (admins only, under the `/ap watch` subgroup): **each hashta
 own channel** - `/ap watch add #tag #channel [@role]` watches a hashtag, says where its threads open
 (forum **or** text), and optionally which role to ping for it. Several hashtags may point at the same
 channel, and each carries its own ping role. `/ap watch remove #tag` drops one; `/ap watch ping #tag
-[@role]` changes or clears just that hashtag's ping; `/ap watch date_prefix on|off` toggles the
+[@role]` changes or clears just that hashtag's ping; `/ap watch announce [#channel]` routes new-room
+announcements (and their pings) to one channel; `/ap watch date_prefix on|off` toggles the
 thread-name date prefix (below); `/ap watch list` shows the whole config. Watching is active as soon
 as one hashtag is mapped - there is no separate channel step to complete.
+
+The watcher opens threads wherever a rule points, **independently of the `/ap` channel allowlist** -
+the two settings answer different questions. But pointing a rule at a channel outside a non-empty
+allowlist yields bot-managed threads in which every `/ap` command is refused, so the mismatch is
+surfaced in three places: `/ap watch add` warns when you create one, `/ap access channel_remove`
+warns about the rules a removal strands, and `/ap watch list` marks each stranded rule with a ⚠️.
+All three are warnings, never refusals - the rule is still created, the channel still removed.
 
 Forum tag mapping (admins only, under the `/ap tags` subgroup): map a forum channel's **Discord tags**
 to words the bot looks for in the lobby room. `/ap tags set #forum <tag> <keywords>` (the tag name
@@ -138,6 +146,28 @@ perm set); creating threads needs **Create Public Threads** + **Send Messages in
 the post needs **Pin Messages** (a refused pin is logged, not fatal); keeping forum tags in step
 needs **Manage Threads**.
 
+**Announcements.** `/ap watch announce #channel` sets one announcement channel per server (an
+announcement/news channel or a plain text channel - both are text channels to Discord); omit the
+channel to clear it. When set, each new tracked room gets one compact line there instead of a ping
+in its own thread:
+
+```
+[Room Name](<link to the thread>) <relative closing time> @Role
+```
+
+The role pinged is the one on the matching hashtag's watch rule. **The ping happens in exactly one
+place**: with an announcement channel set the thread post carries no role mention, and without one
+the ping stays in the thread as before. If the configured channel has gone missing the bot falls
+back to pinging in the thread rather than dropping the notification.
+
+That announcement is **edited in place** when the room's name or closing time changes - never
+re-posted, so the channel keeps one line per room and nobody is notified twice (Discord does not
+notify on edits). The bot does **not** auto-publish (crosspost) in an announcement/news channel:
+publishing is capped at ~10 messages per hour per channel, and editing an already-published message
+is rate-limited far more aggressively than editing a normal one - which would make exactly the
+name/closing-time upkeep above slow and failure-prone. Publish by hand if a room warrants it. The thread's own role mention is rendered *into* the maintained post rather than
+prepended once at creation, so re-editing the post on a room change can't silently drop it.
+
 **The room's creator** (the lobby's `author_id`) is `@`-mentioned in the post and added to the
 thread. If they are **not a member of the guild**, the bot opens nothing and pings nobody - it logs
 the skip at INFO and defers the room, so a later poll picks it up if they join. (Deferral is
@@ -150,6 +180,29 @@ pinned message. If the URL changes (a regeneration), the old announcement is del
 The link is read from the lobby's dedicated **Room URL** setting when the API serializes it
 (`room_url`; see the lobby-side note below), and until then from an `archipelago.gg/room/…` link in
 the room's description.
+
+**Untrusted room text.** A lobby room's name and description are written by whoever created the
+room, and the bot repeats them into Discord, so both are treated as hostile input:
+
+- The client is constructed with `allowed_mentions=AllowedMentions.none()`, so **nothing the bot
+  posts notifies anyone** unless that message opts in explicitly (the role ping, the organizer
+  mention). This matters because discord.py's per-message default is the unsafe one: an
+  `AllowedMentions` built without `everyone=` leaves it a *truthy* sentinel, which would let an
+  `@everyone` in a room name ping the server.
+- **Room names are rendered as literal text** wherever they appear in a message - markdown and
+  mentions both escaped. Escaping the brackets is what stops `x](https://evil) [y` breaking out of
+  the announcement's `[Room Name](<link>)` into a forged link; discord.py's `escape_markdown` only
+  matches a *complete* `[x](y)` and leaves bare brackets alone.
+- **Descriptions keep their markdown**, including `[label](url)` links - organizers are meant to be
+  able to format them - but mentions are escaped there too. A description can therefore link
+  anywhere, which is accepted: it's the organizer's own text shown to their own players.
+- Relayed Archipelago chat gets the same mention escaping, for the same reason.
+
+Thread *names* are deliberately not escaped: a thread's name is plain text to Discord, so escaping
+would just show the backslashes.
+
+**Room descriptions** are appended to the maintained post as a trailing block quote, trimmed to 500
+characters with an ellipsis. It goes last because `>>>` quotes everything after it.
 
 **Thread names** track the lobby room's name, and are **kept in step** - if the room is renamed the
 thread follows. With `/ap watch date_prefix on` the name is prefixed with the room's **close date in
@@ -203,7 +256,10 @@ Log* permission so it can auto-detect who added it.
   hold it outside that directory instead.
 
 Back up both `./pgdata` and `./data` (or the DB + the key). Schema is created automatically on
-startup; additive migrations live in `BindingStore._migrate`.
+startup from `_SCHEMA`. There are **no migrations** while this is pre-deployment: schema changes go
+into `_SCHEMA` alone and a fresh database gets them whole. `BindingStore._migrate` is the hook for
+the first change made once real data exists (it runs on every connect, after `_SCHEMA`); it is
+deliberately empty until then.
 
 ## Logging
 

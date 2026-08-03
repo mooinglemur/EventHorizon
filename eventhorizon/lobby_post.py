@@ -11,6 +11,8 @@ import re
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 
+from discord.utils import escape_mentions
+
 from .db import WatchRule
 from .lobby_api import LobbyOpenRoom, room_page_url
 
@@ -125,12 +127,71 @@ def render_thread_title(room: LobbyOpenRoom, *, date_prefix: bool) -> str:
     return name[:DISCORD_THREAD_NAME_LIMIT]
 
 
+# Inline Discord markdown specials. Escaping `[` and `]` is what kills masked-link injection:
+# discord.py's ``escape_markdown`` only matches a *complete* ``[x](y)`` and leaves bare brackets
+# alone, so `x](http://evil) [y` would break straight out of ``[{name}](<url>)``.
+_MARKDOWN_SPECIALS = set("\\*_~|`[]")
+
+
+def safe_title(text: str) -> str:
+    """Untrusted room name for use *inside a message*: rendered as literal text.
+
+    Names carry no formatting by policy, so everything is neutralised - markdown so a name can't
+    style the post or forge a link, mentions so it can't ping. Note this is for message bodies
+    only: ``render_thread_title`` uses the raw name, because a thread's *name* is plain text to
+    Discord and escaping it would show the backslashes.
+    """
+    escaped = "".join(f"\\{c}" if c in _MARKDOWN_SPECIALS else c for c in text)
+    return escape_mentions(escaped)
+
+
+def safe_description(text: str) -> str:
+    """Untrusted room description: formatting kept, mentions defused.
+
+    Organizers write real prose here and are meant to be able to use markdown - including
+    ``[label](url)`` links - so markdown is deliberately preserved. Only mentions are escaped, and
+    ``AllowedMentions`` is the belt to that suspenders: even an unescaped mention wouldn't notify.
+    A description can therefore contain a link to anywhere, which is accepted: it is the room
+    organizer's own text shown to their own players.
+    """
+    return escape_mentions(text)
+
+
+def thread_url(guild_id: int, thread_id: int) -> str:
+    """A jump link to a thread (a forum post's thread id doubles as its channel id)."""
+    return f"https://discord.com/channels/{guild_id}/{thread_id}"
+
+
+def render_announcement(
+    room: LobbyOpenRoom,
+    *,
+    guild_id: int,
+    thread_id: int,
+    ping_role_id: int | None = None,
+) -> str:
+    """The one-line entry for a guild's announcement channel.
+
+    ``[Room Name](<thread link>) <relative close time> @role`` - deliberately compact, since these
+    stack up in a feed. The link is angle-bracketed inside the markdown so Discord doesn't attach a
+    preview embed to every announcement. Re-rendered and edited in place when the room's name or
+    closing time changes; editing never re-notifies, so the ping fires exactly once.
+    """
+    name = safe_title(room.name or "Archipelago lobby room")
+    parts = [f"[{name}](<{thread_url(guild_id, thread_id)}>)"]
+    if room.close_date:
+        parts.append(f"<t:{room.close_date}:R>")
+    if ping_role_id:
+        parts.append(f"<@&{ping_role_id}>")
+    return " ".join(parts)
+
+
 def render_lobby_post(
     room: LobbyOpenRoom,
     *,
     closed: bool,
     lobby_base_url: str,
     organizer_id: int | None = None,
+    ping_role_id: int | None = None,
 ) -> str:
     """The bot's maintained top-of-thread post for a tracked lobby room.
 
@@ -139,9 +200,15 @@ def render_lobby_post(
     wrapped in ``<…>`` so they stay copyable without Discord attaching a preview embed under every
     tracked thread. The archipelago.gg line appears only once the room actually exists, and the
     post is re-edited to carry it (there is no second pinned message).
+
+    ``ping_role_id`` is rendered *into* the body rather than prepended by the caller at creation
+    time: the post is re-edited on every room change, so a mention that only existed in the
+    creation path would be silently edited away on the first edit. Editing never re-notifies, so
+    carrying it costs nothing. It is None when the guild announces in a separate channel instead.
     """
-    name = room.name or "Archipelago lobby room"
-    lines = [f"🔒 **{name}** - this lobby has **closed**." if closed else f"📋 **{name}**"]
+    name = safe_title(room.name or "Archipelago lobby room")
+    lines = [f"<@&{ping_role_id}>"] if ping_role_id else []
+    lines.append(f"🔒 **{name}** - this lobby has **closed**." if closed else f"📋 **{name}**")
     if organizer_id:
         lines.append(f"Organizer: <@{organizer_id}>")
     lines.append(f"🔗 <{room_page_url(lobby_base_url, room.id)}>")
@@ -154,7 +221,28 @@ def render_lobby_post(
         lines.append(f"Closed {when}." if closed else f"Closes {when}.")
     if room.locked and not closed:
         lines.append("🔒 Submissions locked.")
+    blurb = render_description(room.description)
+    if blurb:
+        # Last on purpose: ">>>" quotes everything after it, so nothing may follow.
+        lines.append(blurb)
     return "\n".join(lines)
+
+
+DESCRIPTION_LIMIT = 500
+
+
+def render_description(description: str | None) -> str:
+    """The room's own blurb as a trailing block quote, trimmed if it runs long.
+
+    Truncation happens on the raw text and escaping after, so a cut can never land inside an escape
+    sequence. ``>>>`` quotes to the end of the message, which is why this goes last in the post.
+    """
+    text = (description or "").strip()
+    if not text:
+        return ""
+    if len(text) > DESCRIPTION_LIMIT:
+        text = text[:DESCRIPTION_LIMIT].rstrip() + "…"
+    return ">>> " + safe_description(text)
 
 
 def render_room_announcement(room: LobbyOpenRoom, organizer_id: int | None = None) -> str:
