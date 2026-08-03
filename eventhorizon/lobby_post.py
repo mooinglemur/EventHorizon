@@ -86,6 +86,28 @@ def match_forum_tags(
     return matched[:MAX_APPLIED_TAGS]
 
 
+def reconcile_tags(
+    bot_applied: Iterable[int], desired: Iterable[int], current: Iterable[int]
+) -> tuple[list[int], list[int], list[int]]:
+    """Work out a thread's new tag set without fighting whoever curates the channel.
+
+    The bot only ever touches tags it put there itself:
+
+    - **add** what the room newly earns (``desired`` minus what the bot already claimed). A tag a
+      human stripped is still claimed, so it is never re-added - their removal sticks.
+    - **remove** what the bot applied before and the room no longer earns. Removing is a set
+      difference against ``current``, so a tag a human already took off is a no-op.
+    - Everything a human added is in ``current`` and untouched.
+
+    Returns ``(final_tags, added, removed)``; ``final_tags`` is sorted for a stable comparison.
+    """
+    bot_applied, desired, current = set(bot_applied), set(desired), set(current)
+    added = desired - bot_applied
+    removed = bot_applied - desired
+    final = (current | added) - removed
+    return sorted(final), sorted(added), sorted(removed & current)
+
+
 def utc_date(epoch: int) -> str:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%d")
 
@@ -103,17 +125,28 @@ def render_thread_title(room: LobbyOpenRoom, *, date_prefix: bool) -> str:
     return name[:DISCORD_THREAD_NAME_LIMIT]
 
 
-def render_lobby_post(room: LobbyOpenRoom, *, closed: bool, lobby_base_url: str) -> str:
+def render_lobby_post(
+    room: LobbyOpenRoom,
+    *,
+    closed: bool,
+    lobby_base_url: str,
+    organizer_id: int | None = None,
+) -> str:
     """The bot's maintained top-of-thread post for a tracked lobby room.
 
     Closing time uses Discord's ``<t:unix:…>`` timestamp markup so each viewer sees it localized -
-    which is exactly why the lobby API hands us ``close_date`` as an epoch integer. The room link
-    is wrapped in ``<…>`` so it stays copyable without Discord attaching a preview embed under
-    every tracked thread.
+    which is exactly why the lobby API hands us ``close_date`` as an epoch integer. Links are
+    wrapped in ``<…>`` so they stay copyable without Discord attaching a preview embed under every
+    tracked thread. The archipelago.gg line appears only once the room actually exists, and the
+    post is re-edited to carry it (there is no second pinned message).
     """
     name = room.name or "Archipelago lobby room"
     lines = [f"🔒 **{name}** - this lobby has **closed**." if closed else f"📋 **{name}**"]
+    if organizer_id:
+        lines.append(f"Organizer: <@{organizer_id}>")
     lines.append(f"🔗 <{room_page_url(lobby_base_url, room.id)}>")
+    if room.room_url:
+        lines.append(f"🎲 Room: <{room.room_url}>")
     if room.hashtags:
         lines.append("Tags: " + " ".join(f"`#{t}`" for t in sorted(room.hashtags)))
     if room.close_date:
@@ -122,3 +155,12 @@ def render_lobby_post(room: LobbyOpenRoom, *, closed: bool, lobby_base_url: str)
     if room.locked and not closed:
         lines.append("🔒 Submissions locked.")
     return "\n".join(lines)
+
+
+def render_room_announcement(room: LobbyOpenRoom, organizer_id: int | None = None) -> str:
+    """The one-off "the room is up" message, posted separately so it lands in people's feeds.
+
+    Re-posted (old one deleted) if the URL changes, e.g. after a regeneration.
+    """
+    who = f" <@{organizer_id}>" if organizer_id else ""
+    return f"🎲 **The Archipelago room is up!**{who}\n{room.room_url}"

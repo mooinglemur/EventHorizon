@@ -6,6 +6,8 @@ from eventhorizon.lobby_post import (
     keyword_matches,
     match_forum_tags,
     parse_keywords,
+    reconcile_tags,
+    render_room_announcement,
     render_thread_title,
     select_watch_rule,
 )
@@ -68,6 +70,58 @@ def test_room_page_url_tolerates_a_trailing_slash():
 def test_locked_note_only_when_open():
     assert "Submissions locked" in render_lobby_post(_room(locked=True), closed=False)
     assert "Submissions locked" not in render_lobby_post(_room(locked=True), closed=True)
+
+
+def test_post_mentions_the_organizer():
+    body = render_lobby_post(_room(), closed=False, organizer_id=42)
+    assert "Organizer: <@42>" in body
+
+
+def test_post_carries_the_ap_room_once_it_exists():
+    url = "https://archipelago.gg/room/abc123"
+    assert f"<{url}>" in render_lobby_post(_room(room_url=url), closed=False)
+    assert "archipelago.gg" not in render_lobby_post(_room(), closed=False)
+
+
+def test_announcement_names_the_room_and_organizer():
+    url = "https://archipelago.gg/room/abc123"
+    body = render_room_announcement(_room(room_url=url), 42)
+    assert url in body and "<@42>" in body
+
+
+# -- forum tag reconciliation -----------------------------------------
+
+
+def test_reconcile_adds_a_newly_earned_tag():
+    final, added, removed = reconcile_tags(bot_applied=[1], desired=[1, 2], current=[1])
+    assert (final, added, removed) == ([1, 2], [2], [])
+
+
+def test_reconcile_removes_what_the_bot_applied_and_is_no_longer_earned():
+    final, added, removed = reconcile_tags(bot_applied=[1, 2], desired=[1], current=[1, 2])
+    assert (final, added, removed) == ([1], [], [2])
+
+
+def test_reconcile_keeps_a_tag_a_human_added():
+    # 99 was never the bot's; it survives untouched.
+    final, added, removed = reconcile_tags(bot_applied=[1], desired=[1], current=[1, 99])
+    assert final == [1, 99] and not added and not removed
+
+
+def test_reconcile_does_not_re_add_a_tag_a_human_removed():
+    # Still desired, but the bot already claimed it - so its absence is a human decision.
+    final, added, removed = reconcile_tags(bot_applied=[1], desired=[1], current=[])
+    assert final == [] and not added and not removed
+
+
+def test_reconcile_removing_an_already_absent_tag_is_a_no_op():
+    final, added, removed = reconcile_tags(bot_applied=[1], desired=[], current=[99])
+    assert final == [99] and not added and not removed
+
+
+def test_reconcile_from_scratch_applies_everything_desired():
+    final, added, removed = reconcile_tags(bot_applied=[], desired=[1, 2], current=[])
+    assert final == [1, 2] and added == [1, 2] and not removed
 
 
 # -- thread title / date prefix ---------------------------------------

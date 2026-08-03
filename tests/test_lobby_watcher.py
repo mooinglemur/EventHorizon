@@ -141,3 +141,55 @@ async def test_poll_once_dispatches_and_carries_state():
     assert [e.kind for e in seen] == ["entered"]
     # Second poll with the same rooms yields no new events (state carried).
     assert await watcher.poll_once() == []
+
+
+async def test_a_deferred_entered_is_offered_again_next_poll():
+    """A handler returning False (e.g. the room's creator isn't in the guild) must not consume
+    the event - otherwise the room is never retried once they join."""
+    lobby = _FakeLobby([_room("a", "mclabsync")])
+    accept = False
+
+    async def handler(ev):
+        return accept
+
+    watcher = LobbyWatcher(
+        lobby=lobby,
+        watched_provider=lambda: {100: {"mclabsync"}},
+        on_event=handler,
+        interval=0,
+    )
+    assert [e.kind for e in await watcher.poll_once()] == ["entered"]
+    assert [e.kind for e in await watcher.poll_once()] == ["entered"]  # still offered
+    accept = True
+    assert [e.kind for e in await watcher.poll_once()] == ["entered"]  # taken this time
+    assert await watcher.poll_once() == []                             # and now consumed
+
+
+async def test_a_handled_entered_is_consumed():
+    lobby = _FakeLobby([_room("a", "mclabsync")])
+
+    async def handler(ev):
+        return None  # handlers that don't opt in are treated as done
+
+    watcher = LobbyWatcher(
+        lobby=lobby, watched_provider=lambda: {100: {"mclabsync"}}, on_event=handler, interval=0
+    )
+    assert len(await watcher.poll_once()) == 1
+    assert await watcher.poll_once() == []
+
+
+def test_content_edits_emit_updated():
+    # A description edit can change which forum tags a room earns, and adding the ap.gg link is
+    # the signal to announce the room - both must reach the handler.
+    prev = _by_id(_room("a", "mclabsync", name="Old"))
+    for curr in (
+        _by_id(_room("a", "mclabsync", name="New")),
+        _by_id(LobbyOpenRoom(id="a", name="Old", description="now with #race",
+                             close_date=None, locked=False, author_id=None,
+                             hashtags=frozenset({"mclabsync"}))),
+        _by_id(LobbyOpenRoom(id="a", name="Old", description=None, close_date=None,
+                             locked=False, author_id=None, hashtags=frozenset({"mclabsync"}),
+                             room_url="https://archipelago.gg/room/abc")),
+    ):
+        events, _ = diff_rooms(prev, curr, {100: {"mclabsync"}}, {100: {"a"}})
+        assert [e.kind for e in events] == ["updated"], curr

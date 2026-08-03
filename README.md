@@ -118,7 +118,11 @@ autocompletes from the channel), `/ap tags clear #forum <tag>`, `/ap tags list #
 comma-separated, or space-separated when there's no comma (`sync async`, or `weekly sync, sync` for a
 multi-word one). A keyword matches case-insensitively on a **word boundary**, bare or hashtagged, in
 the room's **name or description** - so `sync` matches "Sync", "#sync" and "weekly sync" but never the
-"sync" inside "async". Tags are applied when the thread is created (Discord allows at most 5).
+"sync" inside "async". Tags are applied when the thread is created (Discord allows at most 5) and kept in step
+when the room is edited - **without fighting anyone**. The bot records the tags it applied itself
+and only ever touches those: a tag the room newly earns is added, a tag the bot added that is no
+longer earned is removed, a tag a human added is left alone, and a tag a human *removed* is never
+re-added (the bot already claimed it, so its absence is read as a decision).
 
 Once active, the bot polls the lobby (`GET /api/rooms`, ~once a minute) for open rooms and, per
 server, **opens a thread** for each room carrying a watched hashtag, in that hashtag's channel, with a
@@ -130,12 +134,34 @@ re-poll never double-creates - and a room matching *two* mapped hashtags still g
 in the alphabetically-first matching hashtag's channel (logged at WARNING so the overlap is visible).
 Needs `LOBBY_API_KEY` (the listing endpoint is admin-guarded); tune the cadence with
 `AP_LOBBY_POLL_SECONDS` (0 disables). Pinging a role needs **Mention Everyone** (in the permissive
-perm set); creating threads needs **Create Public Threads** + **Send Messages in Threads**.
+perm set); creating threads needs **Create Public Threads** + **Send Messages in Threads**; pinning
+the post needs **Pin Messages** (a refused pin is logged, not fatal); keeping forum tags in step
+needs **Manage Threads**.
 
-**Thread names** are taken from the lobby room's name, set once at creation and then owned by whoever
-curates the channel - the bot never renames a thread afterwards. With `/ap watch date_prefix on`, the
-name is prefixed with the room's **close date in UTC** (`YYYY-MM-DD`), unless the room name already
-starts with an ISO date (no double-dating) or the room has no close date.
+**The room's creator** (the lobby's `author_id`) is `@`-mentioned in the post and added to the
+thread. If they are **not a member of the guild**, the bot opens nothing and pings nobody - it logs
+the skip at INFO and defers the room, so a later poll picks it up if they join. (Deferral is
+explicit: the watcher only records a room as handled when the handler accepts it, otherwise
+`entered` would fire once and never again.)
+
+**The archipelago.gg room** is announced once it exists: the bot posts a short "the room is up"
+message in the thread *and* folds the link into the maintained post - one announcement, no second
+pinned message. If the URL changes (a regeneration), the old announcement is deleted and re-posted.
+The link is read from the lobby's dedicated **Room URL** setting when the API serializes it
+(`room_url`; see the lobby-side note below), and until then from an `archipelago.gg/room/…` link in
+the room's description.
+
+**Thread names** track the lobby room's name, and are **kept in step** - if the room is renamed the
+thread follows. With `/ap watch date_prefix on` the name is prefixed with the room's **close date in
+UTC** (`YYYY-MM-DD`), unless the room name already starts with an ISO date (no double-dating) or the
+room has no close date; if the room's closing time is later moved, the prefix is recomputed so it
+never states a date that is no longer true. Renaming works without *Manage Threads* - Discord lets a
+thread's creator edit its name, and the bot created it.
+
+The same anti-fighting rule as tags applies: the bot records the name it set and only renames while
+the thread still carries it. **Rename a thread by hand and the bot backs off permanently** - it
+adopts your name as the current one and stops touching the title, even when the room or its close
+date later changes.
 
 **Channel scoping:** the bot works in **any** kind of thread - forum posts *and* threads inside a
 text/announcement channel. By default `/ap` is allowed in any thread. Once an admin adds one or more

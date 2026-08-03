@@ -31,7 +31,9 @@ log = logging.getLogger(__name__)
 
 # What a guild watches (guild_id -> set of normalized hashtags) and the callback we notify.
 WatchedProvider = Callable[[], dict[int, set[str]]]
-EventSink = Callable[["WatchEvent"], Awaitable[None]]
+# Returning False from an ``entered`` handler *defers* that room: it is not recorded as matched, so
+# the next poll emits ``entered`` again. That's how "the organizer isn't in the guild yet" retries.
+EventSink = Callable[["WatchEvent"], Awaitable["bool | None"]]
 
 
 @dataclass(frozen=True)
@@ -59,12 +61,24 @@ def _fmt_tags(tags: frozenset[str]) -> str:
 
 
 def _lifecycle_change(prev: LobbyOpenRoom, curr: LobbyOpenRoom) -> str | None:
-    """Describe a lifecycle change worth re-rendering the thread post for, or None if unchanged."""
+    """Describe a change worth re-rendering the thread post (and re-checking tags) for.
+
+    Covers content as well as lifecycle: a description edit can change which forum tags the room
+    earns, and adding the archipelago.gg link is the signal to announce the room.
+    """
     changes = []
     if prev.close_date != curr.close_date:
         changes.append("closing time")
     if prev.locked != curr.locked:
         changes.append("locked" if curr.locked else "unlocked")
+    if prev.name != curr.name:
+        changes.append("name")
+    if prev.description != curr.description:
+        changes.append("description")
+    if prev.hashtags != curr.hashtags:
+        changes.append("hashtags")
+    if prev.room_url != curr.room_url:
+        changes.append("room url")
     return ", ".join(changes) if changes else None
 
 
@@ -217,13 +231,17 @@ class LobbyWatcher:
         self._matched = new_matched
 
         for event in events:
-            await self._dispatch(event)
+            handled = await self._dispatch(event)
+            if event.kind == "entered" and handled is False:
+                # Deferred, not done: forget the match so the next poll offers it again.
+                self._matched.get(event.guild_id, set()).discard(event.room_id)
         return events
 
-    async def _dispatch(self, event: WatchEvent) -> None:
+    async def _dispatch(self, event: WatchEvent) -> "bool | None":
         if self._on_event is None:
-            return
+            return None
         try:
-            await self._on_event(event)
+            return await self._on_event(event)
         except Exception:
             log.exception("lobby watcher event handler failed for room %s", event.room_id)
+            return None

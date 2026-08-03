@@ -118,3 +118,56 @@ async def test_auto_thread_linkage_and_reverse_lookup(store):
     await store.set_managed_post(1, message_id=888, close_at=None)
     refreshed = await store.get_by_lobby_room(100, "uuid-a")
     assert refreshed.close_at is None and refreshed.managed_message_id == 888
+
+
+async def test_auto_thread_upkeep_fields(store):
+    await store.upsert(Binding(
+        thread_id=1, guild_id=100, source=Source.LOBBY, lobby_room_id="uuid-a",
+        auto_created=True, managed_message_id=888, organizer_id=42,
+        applied_tag_ids=(10, 30),
+    ))
+    got = await store.get(1)
+    assert got.organizer_id == 42
+    assert got.applied_tag_ids == (10, 30)  # BIGINT[] round-trips as a tuple
+    assert got.announce_message_id is None and got.room_url is None
+
+    await store.set_managed_title(1, "2026-07-12 Big Sync")
+    assert (await store.get(1)).managed_title == "2026-07-12 Big Sync"
+
+    await store.set_applied_tag_ids(1, (10,))
+    assert (await store.get(1)).applied_tag_ids == (10,)
+
+    url = "https://archipelago.gg/room/abc"
+    await store.set_announcement(1, url, 999)
+    got = await store.get(1)
+    assert got.room_url == url and got.announce_message_id == 999
+
+    # A regenerated room replaces both together.
+    await store.set_announcement(1, "https://archipelago.gg/room/def", 1001)
+    got = await store.get(1)
+    assert got.room_url.endswith("/def") and got.announce_message_id == 1001
+
+    # An empty tag list persists as empty, not NULL-ish garbage.
+    await store.set_applied_tag_ids(1, ())
+    assert (await store.get(1)).applied_tag_ids == ()
+
+
+async def test_migration_adds_the_phase2_columns_to_an_older_table(store):
+    """The additive-migration hook is what upgrades a database created by an earlier schema."""
+    added = ("organizer_id", "applied_tag_ids", "managed_title", "announce_message_id")
+    for column in added:
+        await store._db.execute(f"ALTER TABLE thread_bindings DROP COLUMN {column}")
+
+    await store._migrate()
+
+    present = {
+        r["column_name"] for r in await store._db.fetch(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'thread_bindings'"
+        )
+    }
+    assert set(added) <= present
+    # And the store works against the migrated table.
+    await store.upsert(Binding(thread_id=1, guild_id=100, source=Source.LOBBY,
+                               organizer_id=42, applied_tag_ids=(7,)))
+    got = await store.get(1)
+    assert got.organizer_id == 42 and got.applied_tag_ids == (7,)

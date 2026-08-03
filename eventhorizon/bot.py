@@ -17,7 +17,9 @@ from .db import Binding, BindingStore, Source, Status, WatchRule
 from .lobby_api import LobbyClient, LobbyOpenRoom
 from .lobby_post import (
     match_forum_tags,
+    reconcile_tags,
     render_lobby_post,
+    render_room_announcement,
     render_thread_title,
     select_watch_rule,
 )
@@ -276,35 +278,64 @@ class EventHorizonBot(commands.Bot):
         """Turn a watcher event into a forum/text thread and its maintained top-of-thread post.
 
         ``entered`` opens (or, after a restart, re-adopts) the thread and pings once; ``updated``
-        re-renders the post (closing-time/locked change); ``left`` marks the post closed - unless the
-        drop is merely a config change (guild stopped watching), which leaves the thread untouched.
+        re-renders the post, re-checks forum tags and announces the archipelago.gg room when it
+        appears; ``left`` marks the post closed - unless the drop is merely a config change (guild
+        stopped watching), which leaves the thread untouched.
+
+        Returns ``False`` for an ``entered`` the watcher should offer again next poll (the room's
+        organizer isn't in the guild yet); see ``lobby_watcher.EventSink``.
         """
         room = event.room
         if room is None:
-            return
+            return None
         log.info(
             "lobby watch [guild %s] %s: room %s (%s) - %s",
             event.guild_id, event.kind.upper(), event.room_id, room.name or "?", event.reason,
         )
         if event.kind == "entered":
-            await self._open_or_adopt_lobby_thread(event, room)
-        elif event.kind == "updated":
-            await self._refresh_lobby_post(event, room, closed=False)
+            return await self._open_or_adopt_lobby_thread(event, room)
+        if event.kind == "updated":
+            await self._refresh_lobby_thread(event, room, closed=False)
         elif event.kind == "left":
             if event.reason == "no longer watched":
-                return  # config change, not a room lifecycle change - leave the creator's thread alone
-            await self._refresh_lobby_post(event, room, closed=True)
+                return None  # config change, not a room lifecycle change - leave the thread alone
+            await self._refresh_lobby_thread(event, room, closed=True)
+        return None
 
-    async def _open_or_adopt_lobby_thread(self, event: WatchEvent, room: LobbyOpenRoom) -> None:
+    async def _resolve_organizer(
+        self, guild: discord.Guild, room: LobbyOpenRoom
+    ) -> discord.Member | None:
+        """The room creator as a member of this guild, or None if they aren't one.
+
+        Uses the member cache when the members intent is on, else a single REST lookup (which does
+        not need the privileged intent). A room whose creator isn't here is skipped entirely.
+        """
+        if not room.author_id:
+            return None
+        member = guild.get_member(room.author_id)
+        if member is not None:
+            return member
+        try:
+            return await guild.fetch_member(room.author_id)
+        except discord.NotFound:
+            return None
+        except discord.HTTPException as exc:
+            log.warning(
+                "lobby watch [guild %s]: member lookup for %s failed: %s",
+                guild.id, room.author_id, exc,
+            )
+            return None
+
+    async def _open_or_adopt_lobby_thread(self, event: WatchEvent, room: LobbyOpenRoom) -> bool:
         existing = await self.store.get_by_lobby_room(event.guild_id, event.room_id)
         if existing is not None:
-            # Already have a thread (e.g. a post-restart re-emit) - refresh its post instead of
-            # opening a duplicate. The UNIQUE(guild_id, lobby_room_id) index also backstops this.
-            await self._refresh_lobby_post(event, room, closed=False, binding=existing)
-            return
+            # Already have a thread (e.g. a post-restart re-emit) - refresh it instead of opening a
+            # duplicate. The UNIQUE(guild_id, lobby_room_id) index also backstops this.
+            await self._refresh_lobby_thread(event, room, closed=False, binding=existing)
+            return True
         rule = self._rule_for(event.guild_id, event.matched)
         if rule is None:
-            return  # the rule was removed between the poll and now; nothing to open
+            return True  # the rule was removed between the poll and now; nothing to open
         channel = self.get_channel(rule.channel_id) or await self._safe_fetch_channel(
             rule.channel_id
         )
@@ -313,44 +344,69 @@ class EventHorizonBot(commands.Bot):
                 "lobby watch [guild %s]: #%s target channel %s missing or not a forum/text channel",
                 event.guild_id, rule.hashtag, rule.channel_id,
             )
-            return
-        role = channel.guild.get_role(rule.ping_role_id) if rule.ping_role_id else None
-        thread_id, message_id = await self._create_lobby_thread(channel, room, role)
-        if thread_id is None:
-            return
-        await self.store.upsert(
-            Binding(
-                thread_id=thread_id,
-                guild_id=event.guild_id,
-                source=Source.LOBBY,
-                lobby_room_id=event.room_id,
-                status=Status.PENDING,
-                auto_created=True,
-                managed_message_id=message_id,
-                close_at=room.close_date,
+            return True
+        # No thread and no ping for a room whose organizer isn't in this guild - we'd be announcing
+        # a room to people who can't reach its owner. Deferred, not dropped: returning False keeps
+        # the room unmatched so a later poll retries it, e.g. once they join.
+        organizer = await self._resolve_organizer(channel.guild, room)
+        if organizer is None:
+            log.info(
+                "lobby watch [guild %s]: skipping room %s - creator %s is not a member "
+                "(will retry on a later poll)",
+                event.guild_id, event.room_id, room.author_id or "unknown",
             )
+            return False
+        role = channel.guild.get_role(rule.ping_role_id) if rule.ping_role_id else None
+        tags = self._forum_tags_for(channel, room)
+        title = render_thread_title(
+            room, date_prefix=event.guild_id in self.date_prefix_guilds
         )
+        thread_id, message_id = await self._create_lobby_thread(
+            channel, room, role, organizer, tags, title
+        )
+        if thread_id is None:
+            return True
+        binding = Binding(
+            thread_id=thread_id,
+            guild_id=event.guild_id,
+            source=Source.LOBBY,
+            lobby_room_id=event.room_id,
+            status=Status.PENDING,
+            auto_created=True,
+            managed_message_id=message_id,
+            close_at=room.close_date,
+            organizer_id=organizer.id,
+            applied_tag_ids=tuple(t.id for t in tags),
+            managed_title=title,
+        )
+        await self.store.upsert(binding)
         log.info(
             "lobby watch [guild %s]: opened thread %s in channel %s for room %s (#%s)",
             event.guild_id, thread_id, rule.channel_id, event.room_id, rule.hashtag,
         )
+        # A room already carrying its archipelago.gg link gets announced right away.
+        await self._sync_room_announcement(binding, room)
+        return True
 
     async def _create_lobby_thread(
         self,
         channel: "discord.ForumChannel | discord.TextChannel",
         room: LobbyOpenRoom,
         role: discord.Role | None,
+        organizer: discord.Member,
+        tags: list[discord.ForumTag],
+        title: str,
     ) -> tuple[int | None, int | None]:
         """Open the thread + starter post. Returns (thread_id, managed_message_id) or (None, None)."""
-        title = render_thread_title(
-            room, date_prefix=channel.guild.id in self.date_prefix_guilds
-        )
         body = render_lobby_post(
-            room, closed=False, lobby_base_url=self.config.lobby_api_base
+            room,
+            closed=False,
+            lobby_base_url=self.config.lobby_api_base,
+            organizer_id=organizer.id,
         )
         content = f"{role.mention}\n{body}" if role else body
-        allowed = (
-            discord.AllowedMentions(roles=[role]) if role else discord.AllowedMentions.none()
+        allowed = discord.AllowedMentions(
+            roles=[role] if role else False, users=[organizer]
         )
         try:
             if isinstance(channel, discord.ForumChannel):
@@ -358,25 +414,40 @@ class EventHorizonBot(commands.Bot):
                     name=title,
                     content=content,
                     allowed_mentions=allowed,
-                    applied_tags=self._forum_tags_for(channel, room),
+                    applied_tags=tags,
                 )
-                return created.thread.id, created.message.id
-            thread = await channel.create_thread(
-                name=title, type=discord.ChannelType.public_thread
-            )
-            message = await thread.send(content, allowed_mentions=allowed)
-            return thread.id, message.id
+                thread, message = created.thread, created.message
+            else:
+                thread = await channel.create_thread(
+                    name=title, type=discord.ChannelType.public_thread
+                )
+                message = await thread.send(content, allowed_mentions=allowed)
         except discord.HTTPException as exc:
             log.warning("lobby watch: failed to open thread in channel %s: %s", channel.id, exc)
             return None, None
+        await self._pin(message)
+        try:
+            await thread.add_user(organizer)
+        except discord.HTTPException as exc:
+            log.debug("lobby watch: could not add organizer to thread %s: %s", thread.id, exc)
+        return thread.id, message.id
+
+    async def _pin(self, message: discord.Message) -> None:
+        """Pin the bot's post. Needs Pin Messages on the parent channel; not fatal if refused."""
+        try:
+            await message.pin()
+        except discord.HTTPException as exc:
+            log.warning(
+                "lobby watch: could not pin the post in thread %s (need Pin Messages?): %s",
+                message.channel.id, exc,
+            )
 
     def _forum_tags_for(
         self, channel: discord.ForumChannel, room: LobbyOpenRoom
     ) -> list[discord.ForumTag]:
         """Which of the channel's forum tags this room earns, per the admin's keyword map.
 
-        Applied once at creation, like the title - the thread then belongs to the channel's members
-        to re-tag. Tags deleted from the channel since being mapped are simply skipped.
+        Tags deleted from the channel since being mapped are simply skipped.
         """
         keywords_by_tag = self.forum_tag_keywords.get(channel.id)
         if not keywords_by_tag:
@@ -391,7 +462,7 @@ class EventHorizonBot(commands.Bot):
             )
         return tags
 
-    async def _refresh_lobby_post(
+    async def _refresh_lobby_thread(
         self,
         event: WatchEvent,
         room: LobbyOpenRoom,
@@ -399,12 +470,16 @@ class EventHorizonBot(commands.Bot):
         closed: bool,
         binding: Binding | None = None,
     ) -> None:
+        """Bring a tracked thread back in line with the room: post, forum tags, room announcement."""
         if binding is None:
             binding = await self.store.get_by_lobby_room(event.guild_id, event.room_id)
         if binding is None or not binding.auto_created or binding.managed_message_id is None:
-            return  # only maintain posts in threads we opened
+            return  # only maintain threads we opened
         body = render_lobby_post(
-            room, closed=closed, lobby_base_url=self.config.lobby_api_base
+            room,
+            closed=closed,
+            lobby_base_url=self.config.lobby_api_base,
+            organizer_id=binding.organizer_id,
         )
         if await self._edit_managed_post(binding, body):
             await self.store.set_managed_post(
@@ -412,6 +487,111 @@ class EventHorizonBot(commands.Bot):
                 binding.managed_message_id,
                 None if closed else room.close_date,
             )
+        if not closed:
+            await self._sync_thread_title(binding, room)
+            await self._sync_forum_tags(binding, room)
+            await self._sync_room_announcement(binding, room)
+
+    async def _sync_thread_title(self, binding: Binding, room: LobbyOpenRoom) -> None:
+        """Keep the thread name in step with the room - unless someone has renamed it by hand.
+
+        Both halves of the name can drift: the lobby room's name, and (with the guild's date prefix
+        on) its close date, which is the whole point of the prefix. The bot only renames while the
+        thread still carries the name it set, so a human's rename wins permanently - the same rule
+        as forum tags. Renaming needs no Manage Threads: the bot created the thread, and Discord
+        lets a thread's creator edit its name.
+        """
+        desired = render_thread_title(
+            room, date_prefix=binding.guild_id in self.date_prefix_guilds
+        )
+        if desired == binding.managed_title:
+            return
+        thread = self.get_channel(binding.thread_id) or await self._safe_fetch_channel(
+            binding.thread_id
+        )
+        if not isinstance(thread, discord.Thread):
+            return
+        if binding.managed_title is not None and thread.name != binding.managed_title:
+            log.info(
+                "lobby watch: thread %s was renamed by hand (%r); leaving the title alone",
+                thread.id, thread.name,
+            )
+            # Stop trying on every future edit - the name is theirs now.
+            binding.managed_title = thread.name
+            await self.store.set_managed_title(binding.thread_id, thread.name)
+            return
+        try:
+            await thread.edit(name=desired)
+        except discord.HTTPException as exc:
+            log.warning("lobby watch: could not rename thread %s: %s", thread.id, exc)
+            return
+        log.info("lobby watch: renamed thread %s to %r", thread.id, desired)
+        binding.managed_title = desired
+        await self.store.set_managed_title(binding.thread_id, desired)
+
+    async def _sync_forum_tags(self, binding: Binding, room: LobbyOpenRoom) -> None:
+        """Re-apply the bot's own tag choices after a room edit, leaving human edits intact."""
+        thread = self.get_channel(binding.thread_id) or await self._safe_fetch_channel(
+            binding.thread_id
+        )
+        if not isinstance(thread, discord.Thread):
+            return
+        parent = thread.parent
+        if not isinstance(parent, discord.ForumChannel):
+            return  # only forum threads carry tags
+        desired = [t.id for t in self._forum_tags_for(parent, room)]
+        current = [t.id for t in thread.applied_tags]
+        final, added, removed = reconcile_tags(binding.applied_tag_ids, desired, current)
+        if added or removed:
+            by_id = {t.id: t for t in parent.available_tags}
+            try:
+                await thread.edit(applied_tags=[by_id[i] for i in final if i in by_id])
+            except discord.HTTPException as exc:
+                log.warning("lobby watch: could not retag thread %s: %s", thread.id, exc)
+                return
+            log.info(
+                "lobby watch: thread %s tags +%s -%s", thread.id, added or "[]", removed or "[]"
+            )
+        if tuple(desired) != binding.applied_tag_ids:
+            binding.applied_tag_ids = tuple(desired)
+            await self.store.set_applied_tag_ids(binding.thread_id, binding.applied_tag_ids)
+
+    async def _sync_room_announcement(self, binding: Binding, room: LobbyOpenRoom) -> None:
+        """Announce the archipelago.gg room, re-announcing if its URL changed (a regeneration).
+
+        The maintained post already carries the URL, so the announcement exists purely to land in
+        people's feeds - hence exactly one of them, replaced rather than added to.
+        """
+        if not room.room_url or room.room_url == binding.room_url:
+            return
+        thread = self.get_channel(binding.thread_id) or await self._safe_fetch_channel(
+            binding.thread_id
+        )
+        if not isinstance(thread, discord.Thread):
+            return
+        if binding.announce_message_id is not None:
+            try:
+                old = await thread.fetch_message(binding.announce_message_id)
+                await old.delete()
+            except discord.HTTPException as exc:
+                log.debug("lobby watch: old announcement in %s not removed: %s", thread.id, exc)
+        allowed = (
+            discord.AllowedMentions(users=True) if binding.organizer_id
+            else discord.AllowedMentions.none()
+        )
+        try:
+            message = await thread.send(
+                render_room_announcement(room, binding.organizer_id), allowed_mentions=allowed
+            )
+        except discord.HTTPException as exc:
+            log.warning("lobby watch: could not announce the room in %s: %s", thread.id, exc)
+            return
+        binding.room_url, binding.announce_message_id = room.room_url, message.id
+        await self.store.set_announcement(binding.thread_id, room.room_url, message.id)
+        log.info(
+            "lobby watch: announced room %s in thread %s (%s)",
+            room.id, thread.id, room.room_url,
+        )
 
     async def _edit_managed_post(self, binding: Binding, body: str) -> bool:
         thread = self.get_channel(binding.thread_id) or await self._safe_fetch_channel(

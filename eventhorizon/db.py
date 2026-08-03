@@ -84,6 +84,18 @@ class Binding:
     auto_created: bool = False
     managed_message_id: int | None = None
     close_at: int | None = None
+    # The lobby room's creator (Discord user id): mentioned in the post, and the basis for a future
+    # organizer-level grant over this binding.
+    organizer_id: int | None = None
+    # Forum tags the bot itself last applied. Tracked so tag upkeep only ever touches the bot's own
+    # choices - a tag a human added stays, and one a human removed is not re-added.
+    applied_tag_ids: tuple[int, ...] = ()
+    # The thread name the bot last set. Same idea as applied_tag_ids: the title is only re-synced
+    # while it still matches this, so a human's rename is never overwritten.
+    managed_title: str | None = None
+    # The bot's separate "the room is up" announcement, deleted and re-posted if the room URL
+    # changes (a regeneration). ``room_url`` above holds the URL it currently announces.
+    announce_message_id: int | None = None
 
     @classmethod
     def from_row(cls, row: asyncpg.Record) -> "Binding":
@@ -104,6 +116,10 @@ class Binding:
             auto_created=row["auto_created"],
             managed_message_id=row["managed_message_id"],
             close_at=row["close_at"],
+            organizer_id=row["organizer_id"],
+            applied_tag_ids=tuple(row["applied_tag_ids"] or ()),
+            managed_title=row["managed_title"],
+            announce_message_id=row["announce_message_id"],
         )
 
 
@@ -125,6 +141,10 @@ CREATE TABLE IF NOT EXISTS thread_bindings (
     auto_created         BOOLEAN NOT NULL DEFAULT FALSE,
     managed_message_id   BIGINT,
     close_at             BIGINT,
+    organizer_id         BIGINT,
+    applied_tag_ids      BIGINT[],
+    managed_title        TEXT,
+    announce_message_id  BIGINT,
     created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -177,6 +197,10 @@ class BindingStore:
         )
         await self._add_column_if_missing("thread_bindings", "managed_message_id", "BIGINT")
         await self._add_column_if_missing("thread_bindings", "close_at", "BIGINT")
+        await self._add_column_if_missing("thread_bindings", "organizer_id", "BIGINT")
+        await self._add_column_if_missing("thread_bindings", "applied_tag_ids", "BIGINT[]")
+        await self._add_column_if_missing("thread_bindings", "managed_title", "TEXT")
+        await self._add_column_if_missing("thread_bindings", "announce_message_id", "BIGINT")
         await self._db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS thread_bindings_guild_lobby_room "
             "ON thread_bindings (guild_id, lobby_room_id) WHERE lobby_room_id IS NOT NULL"
@@ -207,8 +231,10 @@ class BindingStore:
             INSERT INTO thread_bindings
                 (thread_id, guild_id, source, lobby_room_id, room_url, slot_name,
                  host, port, server_password_enc, connect_password_enc, feed_mode, closed,
-                 status, auto_created, managed_message_id, close_at, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, now())
+                 status, auto_created, managed_message_id, close_at, organizer_id,
+                 applied_tag_ids, managed_title, announce_message_id, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+                    $17, $18, $19, $20, now())
             ON CONFLICT (thread_id) DO UPDATE SET
                 guild_id             = EXCLUDED.guild_id,
                 source               = EXCLUDED.source,
@@ -225,6 +251,10 @@ class BindingStore:
                 auto_created         = EXCLUDED.auto_created,
                 managed_message_id   = EXCLUDED.managed_message_id,
                 close_at             = EXCLUDED.close_at,
+                organizer_id         = EXCLUDED.organizer_id,
+                applied_tag_ids      = EXCLUDED.applied_tag_ids,
+                managed_title        = EXCLUDED.managed_title,
+                announce_message_id  = EXCLUDED.announce_message_id,
                 updated_at           = now()
             """,
             binding.thread_id,
@@ -243,6 +273,10 @@ class BindingStore:
             binding.auto_created,
             binding.managed_message_id,
             binding.close_at,
+            binding.organizer_id,
+            list(binding.applied_tag_ids),
+            binding.managed_title,
+            binding.announce_message_id,
         )
 
     async def get(self, thread_id: int) -> Binding | None:
@@ -271,6 +305,32 @@ class BindingStore:
             "UPDATE thread_bindings SET managed_message_id = $1, close_at = $2, updated_at = now() "
             "WHERE thread_id = $3",
             message_id, close_at, thread_id,
+        )
+
+    async def set_applied_tag_ids(self, thread_id: int, tag_ids: tuple[int, ...]) -> None:
+        """Record the forum tags the bot itself applied, so later upkeep only touches its own."""
+        await self._db.execute(
+            "UPDATE thread_bindings SET applied_tag_ids = $1, updated_at = now() "
+            "WHERE thread_id = $2",
+            list(tag_ids), thread_id,
+        )
+
+    async def set_managed_title(self, thread_id: int, title: str) -> None:
+        """Record the thread name the bot set, so a later human rename is detectable."""
+        await self._db.execute(
+            "UPDATE thread_bindings SET managed_title = $1, updated_at = now() "
+            "WHERE thread_id = $2",
+            title, thread_id,
+        )
+
+    async def set_announcement(
+        self, thread_id: int, room_url: str | None, message_id: int | None
+    ) -> None:
+        """Record the announced archipelago.gg room URL and the message announcing it."""
+        await self._db.execute(
+            "UPDATE thread_bindings SET room_url = $1, announce_message_id = $2, "
+            "updated_at = now() WHERE thread_id = $3",
+            room_url, message_id, thread_id,
         )
 
     async def delete(self, thread_id: int) -> bool:

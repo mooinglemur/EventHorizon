@@ -8,6 +8,7 @@ returns room metadata plus ``server_info { host, port }`` once the room is hoste
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -55,6 +56,19 @@ def normalize_hashtag(tag: str) -> str:
     leading '#'. ``"#MCLabSync"`` and ``"mclabsync"`` both become ``"mclabsync"``.
     """
     return tag.strip().lstrip("#").strip().lower()
+
+
+# An archipelago.gg room link. Host-qualified on purpose: the lobby's own room pages are also
+# ``/room/<id>``, so a bare "/room/…" pattern would happily match the lobby link in a description.
+_AP_ROOM_URL_RE = re.compile(r"https?://(?:www\.)?archipelago\.gg/room/[A-Za-z0-9\-]+")
+
+
+def extract_ap_room_url(text: str | None) -> str | None:
+    """First archipelago.gg room link in a blob of text, or None."""
+    if not text:
+        return None
+    match = _AP_ROOM_URL_RE.search(text)
+    return match.group(0) if match else None
 
 
 def room_page_url(base_url: str, room_id: str) -> str:
@@ -118,6 +132,9 @@ class LobbyOpenRoom:
     locked: bool
     author_id: int | None
     hashtags: frozenset[str]
+    # The archipelago.gg room, once the organizer has one. Preferred from the lobby's dedicated
+    # Room URL field; until the lobby serializes it, read from a link in the description.
+    room_url: str | None = None
 
 
 class LobbyApiError(RuntimeError):
@@ -135,14 +152,19 @@ def _parse_open_room(item: dict) -> LobbyOpenRoom:
         for h in item.get("hashtags", [])
         if isinstance(h, str) and normalize_hashtag(h)
     }
+    description = item.get("description")
+    # The lobby has a dedicated room_url setting but doesn't serialize it yet; prefer it when it
+    # appears, and meanwhile pick up a link pasted into the description. Empty string == unset.
+    room_url = (item.get("room_url") or "").strip() or None
     return LobbyOpenRoom(
         id=str(item["id"]),
         name=item.get("name"),
-        description=item.get("description"),
+        description=description,
         close_date=_coerce_epoch(item.get("close_date")),
         locked=bool(item.get("locked", False)),
         author_id=_as_int(item.get("author_id")),
         hashtags=frozenset(tags),
+        room_url=room_url or extract_ap_room_url(description),
     )
 
 

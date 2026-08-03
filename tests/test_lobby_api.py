@@ -93,3 +93,41 @@ async def test_list_open_rooms_rejects_non_200():
     with pytest.raises(LobbyApiError):
         await client.list_open_rooms()
     await client.close()
+
+
+def test_extract_ap_room_url_is_host_qualified():
+    from eventhorizon.lobby_api import extract_ap_room_url
+
+    assert extract_ap_room_url("play here: https://archipelago.gg/room/aB3-x9 now") == (
+        "https://archipelago.gg/room/aB3-x9"
+    )
+    assert extract_ap_room_url("http://www.archipelago.gg/room/k1") == (
+        "http://www.archipelago.gg/room/k1"
+    )
+    # The lobby's own room pages are /room/<uuid> too - they must not be mistaken for the AP room.
+    assert extract_ap_room_url("https://ap-lobby.ionium.us/room/a8a5a548-6184") is None
+    assert extract_ap_room_url("no link here") is None
+    assert extract_ap_room_url(None) is None
+
+
+async def test_room_url_prefers_the_api_field_then_the_description():
+    def handler(request):
+        return httpx.Response(200, json={"rooms": [
+            # The lobby's dedicated Room URL field, once it serializes it.
+            {"id": "u1", "name": "A", "description": "https://archipelago.gg/room/from-desc",
+             "close_date": 1, "locked": False, "author_id": 1, "hashtags": [],
+             "room_url": "https://archipelago.gg/room/from-field"},
+            # Until then, a link pasted into the description is used.
+            {"id": "u2", "name": "B", "description": "up at https://archipelago.gg/room/pasted",
+             "close_date": 1, "locked": False, "author_id": 1, "hashtags": []},
+            # An empty field is not a URL.
+            {"id": "u3", "name": "C", "description": "no link", "close_date": 1,
+             "locked": False, "author_id": 1, "hashtags": [], "room_url": ""},
+        ]})
+
+    client = _client_with(handler)
+    rooms = {r.id: r for r in await client.list_open_rooms()}
+    await client.close()
+    assert rooms["u1"].room_url == "https://archipelago.gg/room/from-field"
+    assert rooms["u2"].room_url == "https://archipelago.gg/room/pasted"
+    assert rooms["u3"].room_url is None
