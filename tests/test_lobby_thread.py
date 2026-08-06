@@ -14,6 +14,7 @@ from eventhorizon.bot import EventHorizonBot
 from eventhorizon.config import Config
 from eventhorizon.db import Binding, Source, Status, WatchRule
 from eventhorizon.lobby_api import LobbyOpenRoom
+from eventhorizon.lobby_post import render_lobby_post
 from eventhorizon.lobby_watcher import WatchEvent
 
 GUILD = 55
@@ -422,10 +423,24 @@ async def test_a_hand_renamed_thread_is_left_alone(bot):
     thread = _thread()
     thread.name = "🔥 our big sync 🔥"  # someone renamed it
     thread.send = AsyncMock()
-    await _refresh(bot, _bound(), _room(name="Bigger Sync"), thread)
+    binding = _bound()
+    await _refresh(bot, binding, _room(name="Bigger Sync"), thread)
     thread.edit.assert_not_awaited()
-    # And the bot adopts their name, so it stops trying on every later edit.
-    bot.store.set_managed_title.assert_awaited_once_with(1234, "🔥 our big sync 🔥")
+    # managed_title keeps the bot's own last title, not theirs - see below for why.
+    bot.store.set_managed_title.assert_not_awaited()
+    assert binding.managed_title == "Big Sync"
+
+
+async def test_a_hand_rename_survives_a_second_room_change(bot):
+    """Regression: adopting the human's name made it equal to managed_title again, so the very
+    next rename sailed past the guard and overwrote them. Their rename must be permanent."""
+    thread = _thread()
+    thread.name = "🔥 our big sync 🔥"
+    thread.send = AsyncMock()
+    binding = _bound()
+    await _refresh(bot, binding, _room(name="Bigger Sync"), thread)
+    await _refresh(bot, binding, _room(name="Biggest Sync"), thread)
+    thread.edit.assert_not_awaited()
 
 
 async def test_date_prefix_upkeep_is_per_guild(bot):
@@ -665,3 +680,227 @@ async def test_relayed_room_chat_cannot_ping(bot):
     bot.get_channel = MagicMock(return_value=thread)
     await bot._relay_to_thread(1234, "player says @everyone hi")
     assert "@everyone" not in thread.send.await_args.args[0]
+
+
+# -- a room that has closed keeps being maintained -----------------------
+#
+# Closed rooms stay in the listing for a day (?closed_within=), so they arrive as ordinary events
+# with `closed=True` rather than through a separate polling path.
+
+
+async def _closed_refresh(bot, binding, room, thread):
+    bot.get_channel = MagicMock(return_value=thread)
+    await bot._refresh_lobby_thread(
+        _event(room, kind="updated"), room, closed=True, binding=binding
+    )
+
+
+async def test_no_new_thread_for_a_room_that_is_already_closed(bot):
+    # Closed rooms are in the listing so existing threads keep being maintained - but opening a
+    # fresh one would announce a room whose signups are already over.
+    channel = _forum_channel()
+    room = _room()
+    bot.watch_rules = {GUILD: {"mclabsync": WatchRule("mclabsync", FORUM)}}
+    bot.get_channel = MagicMock(return_value=channel)
+    event = WatchEvent(
+        guild_id=GUILD, kind="entered", room_id=room.id, room=room,
+        matched=frozenset({"mclabsync"}), reason="new room", closed=True,
+    )
+    assert await bot._open_or_adopt_lobby_thread(event, room) is True
+    channel.create_thread.assert_not_awaited()
+    bot.store.upsert.assert_not_awaited()
+
+
+async def test_an_existing_thread_is_still_maintained_once_closed(bot):
+    # ...but one the bot already opened is adopted and refreshed, not skipped.
+    channel = _forum_channel()
+    thread = _thread()
+    thread.name = "Big Sync"
+    thread.send = AsyncMock()
+    thread.fetch_message = AsyncMock(return_value=_message())
+    bot.store.get_by_lobby_room = AsyncMock(return_value=_bound())
+    bot.get_channel = MagicMock(return_value=thread)
+    room = _room(room_url="https://archipelago.gg/room/abc")
+    event = WatchEvent(
+        guild_id=GUILD, kind="entered", room_id=room.id, room=room,
+        matched=frozenset({"mclabsync"}), reason="restart reconcile", closed=True,
+    )
+    await bot._open_or_adopt_lobby_thread(event, room)
+    channel.create_thread.assert_not_awaited()
+    thread.send.assert_awaited_once()          # the room URL still gets announced
+
+
+async def test_a_closed_rooms_url_is_announced_when_it_appears(bot):
+    """The lobby closes a room before generation runs, so the URL arrives after close."""
+    url = "https://archipelago.gg/room/abc"
+    binding = _bound()
+    thread = _thread()
+    thread.name = "Big Sync"
+    thread.send = AsyncMock(return_value=_message(999))
+    thread.fetch_message = AsyncMock(return_value=_message())
+
+    await _closed_refresh(bot, binding, _room(room_url=url), thread)
+
+    assert url in thread.send.await_args.args[0]          # announced in the thread
+    bot.store.set_room_up_post.assert_awaited_once_with(1234, url, 999)
+    # ...and folded into the maintained post, which reads as closed.
+    edited = thread.fetch_message.return_value.edit.await_args.kwargs["content"]
+    assert f"<{url}>" in edited and "closed" in edited.lower()
+    # Hashtags come from the listing, computed by the lobby - not re-derived here.
+    assert "`#mclabsync`" in edited
+
+
+async def test_a_closed_room_without_a_url_yet_is_left_alone(bot):
+    binding = _bound()
+    thread = _thread()
+    thread.name = "Big Sync"
+    thread.send = AsyncMock()
+    thread.fetch_message = AsyncMock(return_value=_message())
+
+    await _closed_refresh(bot, binding, _room(), thread)
+    thread.send.assert_not_awaited()
+    bot.store.set_room_up_post.assert_not_awaited()
+
+
+async def test_closing_a_room_keeps_its_close_time(bot):
+    """Regression: nulling close_at on close hid the room from the room-URL follow-up sweep,
+    which by definition only ever looks at rooms that have already closed."""
+    thread = _thread()
+    thread.name = "Big Sync"
+    thread.send = AsyncMock()
+    thread.fetch_message = AsyncMock(return_value=_message())
+    bot.get_channel = MagicMock(return_value=thread)
+    room = _room()
+    await bot._refresh_lobby_thread(
+        _event(room, kind="left"), room, closed=True, binding=_bound(),
+    )
+    assert bot.store.set_managed_post.await_args.args[2] == 1783832340
+
+
+async def test_a_regenerated_room_url_is_picked_up_after_close(bot):
+    """A room can be regenerated after it closes, onto a new URL."""
+    old_url = "https://archipelago.gg/room/old1"
+    new_url = "https://archipelago.gg/room/new2"
+    binding = _bound(room_url=old_url, room_up_message_id=999)
+
+    thread = _thread()
+    thread.name = "Big Sync"
+    old_announcement = _message(999)
+    thread.fetch_message = AsyncMock(return_value=old_announcement)
+    thread.send = AsyncMock(return_value=_message(1001))
+
+    await _closed_refresh(bot, binding, _room(room_url=new_url), thread)
+
+    old_announcement.delete.assert_awaited_once()      # exactly one announcement survives
+    assert new_url in thread.send.await_args.args[0]
+    bot.store.set_room_up_post.assert_awaited_once_with(1234, new_url, 1001)
+
+
+async def test_an_unchanged_closed_room_touches_nothing(bot):
+    # Refreshed every poll for a day, so it must be silent when nothing has changed.
+    url = "https://archipelago.gg/room/abc"
+    room = _room(room_url=url)
+    binding = _bound(room_url=url)
+    thread = _thread()
+    thread.name = "Big Sync"
+    thread.send = AsyncMock()
+    existing = _message()
+    existing.content = render_lobby_post(
+        room, closed=True, lobby_base_url="https://ap-lobby.example",
+        organizer_id=ORGANIZER, ping_role_id=None,
+    )
+    thread.fetch_message = AsyncMock(return_value=existing)
+
+    await _closed_refresh(bot, binding, room, thread)
+    thread.send.assert_not_awaited()
+    existing.edit.assert_not_awaited()      # identical content is not re-sent
+    thread.edit.assert_not_awaited()
+    bot.store.set_room_up_post.assert_not_awaited()
+
+
+# -- withdrawing the room URL -------------------------------------------
+
+
+async def test_removing_the_url_deletes_the_announcement(bot):
+    url = "https://archipelago.gg/room/abc"
+    binding = _bound(room_url=url, room_up_message_id=999)
+    thread = _thread()
+    old = _message(999)
+    thread.fetch_message = AsyncMock(return_value=old)
+    thread.send = AsyncMock()
+    bot.get_channel = MagicMock(return_value=thread)
+
+    await bot._sync_room_up_post(binding, _room(room_url=None))
+
+    old.delete.assert_awaited_once()
+    thread.send.assert_not_awaited()                       # nothing replaces it
+    bot.store.set_room_up_post.assert_awaited_once_with(1234, None, None)
+    assert binding.room_url is None and binding.room_up_message_id is None
+
+
+async def test_re_adding_the_same_url_after_a_clear_announces_again(bot):
+    # The point of clearing the stored URL: a re-add must not compare equal and do nothing.
+    url = "https://archipelago.gg/room/abc"
+    binding = _bound(room_url=None, room_up_message_id=None)
+    thread = _thread()
+    thread.send = AsyncMock(return_value=_message(1001))
+    bot.get_channel = MagicMock(return_value=thread)
+
+    await bot._sync_room_up_post(binding, _room(room_url=url))
+    assert url in thread.send.await_args.args[0]
+    bot.store.set_room_up_post.assert_awaited_once_with(1234, url, 1001)
+
+
+async def test_a_room_that_never_had_a_url_is_untouched(bot):
+    thread = _thread()
+    thread.send = AsyncMock()
+    thread.fetch_message = AsyncMock()
+    bot.get_channel = MagicMock(return_value=thread)
+
+    await bot._sync_room_up_post(_bound(), _room(room_url=None))
+    thread.send.assert_not_awaited()
+    thread.fetch_message.assert_not_awaited()
+    bot.store.set_room_up_post.assert_not_awaited()
+
+
+async def test_a_room_renamed_after_close_renames_the_thread(bot):
+    binding = _bound()                       # managed_title == "Big Sync"
+    thread = _thread()
+    thread.name = "Big Sync"
+    thread.send = AsyncMock()
+    thread.fetch_message = AsyncMock(return_value=_message())
+
+    await _closed_refresh(bot, binding, _room(name="Renamed Sync"), thread)
+
+    thread.edit.assert_awaited_once_with(name="Renamed Sync")
+    bot.store.set_managed_title.assert_awaited_once_with(1234, "Renamed Sync")
+    # The post shows the name too, so it follows.
+    edited = thread.fetch_message.return_value.edit.await_args.kwargs["content"]
+    assert "Renamed Sync" in edited
+
+
+async def test_a_rename_after_close_respects_a_hand_renamed_thread(bot):
+    binding = _bound()
+    thread = _thread()
+    thread.name = "🔥 ours 🔥"                # someone took ownership of the name
+    thread.send = AsyncMock()
+    thread.fetch_message = AsyncMock(return_value=_message())
+
+    await _closed_refresh(bot, binding, _room(name="Renamed Sync"), thread)
+    thread.edit.assert_not_awaited()
+
+
+async def test_removing_the_url_after_close_also_updates_the_post(bot):
+    url = "https://archipelago.gg/room/abc"
+    binding = _bound(room_url=url, room_up_message_id=999)
+    thread = _thread()
+    thread.name = "Big Sync"
+    thread.fetch_message = AsyncMock(return_value=_message(999))
+    thread.send = AsyncMock()
+
+    await _closed_refresh(bot, binding, _room(), thread)
+
+    bot.store.set_room_up_post.assert_awaited_once_with(1234, None, None)
+    # The maintained post drops its Room line too, so post and announcement agree.
+    edited = thread.fetch_message.return_value.edit.await_args.kwargs["content"]
+    assert "🎮 Room:" not in edited

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
@@ -35,6 +36,21 @@ WatchedProvider = Callable[[], dict[int, set[str]]]
 # the next poll emits ``entered`` again. That's how "the organizer isn't in the guild yet" retries.
 EventSink = Callable[["WatchEvent"], Awaitable["bool | None"]]
 
+# How far past its close date a room stays in the listing (``?closed_within=``). Generation - and
+# so the archipelago.gg URL - happens after close, and a room may be regenerated shortly after, so
+# the bot keeps watching for a day before letting go. The lobby clamps this server-side.
+CLOSED_WINDOW_SECONDS = 24 * 60 * 60
+
+
+def is_closed(room: LobbyOpenRoom, now: int) -> bool:
+    """Whether a room's signup window has passed.
+
+    Closure is a property of the room's own close date, not of it vanishing from the listing - the
+    listing keeps recently-closed rooms for ``CLOSED_WINDOW_SECONDS``. Reading it this way keeps
+    "closed" distinct from "deleted" and from "aged out of the window", which absence conflates.
+    """
+    return room.close_date is not None and room.close_date <= now
+
 
 @dataclass(frozen=True)
 class WatchEvent:
@@ -42,10 +58,11 @@ class WatchEvent:
 
     ``kind``:
       - ``"entered"`` - now matches ≥1 watched tag (new room, gained a tag, or newly watched).
-      - ``"updated"`` - still matching, but a lifecycle field changed (close time or locked state).
-      - ``"left"``    - no longer matches (lost a tag, room closed, or guild stopped watching).
-    ``room`` is the current room data, or the last-known data if it closed/vanished. ``matched`` is
-    the watched tags involved. ``reason`` is a short human explanation for logging.
+      - ``"updated"`` - still matching, but something worth re-rendering changed (including the
+        room crossing its close date).
+      - ``"left"``    - no longer matches (lost a tag, aged out of the window, or unwatched).
+    ``room`` is the current room data, or the last-known data if it vanished. ``matched`` is the
+    watched tags involved. ``closed`` is the room's state *now*. ``reason`` explains it for logs.
     """
 
     guild_id: int
@@ -54,19 +71,26 @@ class WatchEvent:
     room: LobbyOpenRoom | None
     matched: frozenset[str]
     reason: str
+    closed: bool = False
 
 
 def _fmt_tags(tags: frozenset[str]) -> str:
     return ", ".join(f"#{t}" for t in sorted(tags))
 
 
-def _lifecycle_change(prev: LobbyOpenRoom, curr: LobbyOpenRoom) -> str | None:
+def _lifecycle_change(
+    prev: LobbyOpenRoom, curr: LobbyOpenRoom, *, prev_now: int, now: int
+) -> str | None:
     """Describe a change worth re-rendering the thread post (and re-checking tags) for.
 
     Covers content as well as lifecycle: a description edit can change which forum tags the room
-    earns, and adding the archipelago.gg link is the signal to announce the room.
+    earns, and adding the archipelago.gg link is the signal to announce the room. Crossing the
+    close date counts too - no *field* changes at that moment, only the clock, which is why both
+    poll times are needed to spot the transition.
     """
     changes = []
+    if is_closed(prev, prev_now) != is_closed(curr, now):
+        changes.append("closed" if is_closed(curr, now) else "reopened")
     if prev.close_date != curr.close_date:
         changes.append("closing time")
     if prev.locked != curr.locked:
@@ -87,14 +111,22 @@ def diff_rooms(
     curr_rooms: dict[str, LobbyOpenRoom],
     watched_by_guild: dict[int, set[str]],
     prev_matched: dict[int, set[str]],
+    *,
+    now: int = 0,
+    prev_now: int | None = None,
 ) -> tuple[list[WatchEvent], dict[int, set[str]]]:
-    """Compute per-guild ``entered``/``left`` events for one poll.
+    """Compute per-guild ``entered``/``updated``/``left`` events for one poll.
 
-    Pure: given the previous and current open-room maps (keyed by room UUID), each guild's watched
-    tags, and the room ids each guild matched last poll, return the events plus the new per-guild
+    Pure: given the previous and current room maps (keyed by room UUID), each guild's watched tags,
+    and the room ids each guild matched last poll, return the events plus the new per-guild
     matched-id sets to carry forward. Guilds with an empty watch set produce no events (and are
     dropped from the carried state).
+
+    ``now`` and ``prev_now`` are the two poll times. Both are needed because a room closing changes
+    no field - only the clock moves - so the transition is spotted by comparing ``is_closed``
+    across the pair.
     """
+    prev_now = now if prev_now is None else prev_now
     events: list[WatchEvent] = []
     new_matched: dict[int, set[str]] = {}
 
@@ -126,13 +158,16 @@ def diff_rooms(
                     room=room,
                     matched=frozenset(room.hashtags & watched),
                     reason=reason,
+                    closed=is_closed(room, now),
                 )
             )
 
         for room_id in curr_ids & prev_ids:
             prev = prev_rooms.get(room_id)
             room = curr_rooms[room_id]
-            change = _lifecycle_change(prev, room) if prev else None
+            change = (
+                _lifecycle_change(prev, room, prev_now=prev_now, now=now) if prev else None
+            )
             if change is None:
                 continue
             events.append(
@@ -143,6 +178,7 @@ def diff_rooms(
                     room=room,
                     matched=frozenset(room.hashtags & watched),
                     reason=change,
+                    closed=is_closed(room, now),
                 )
             )
 
@@ -150,8 +186,10 @@ def diff_rooms(
             room = curr_rooms.get(room_id)
             prev = prev_rooms.get(room_id)
             prev_match = frozenset((prev.hashtags & watched) if prev else set())
+            last_known = room or prev
             if room is None:
-                reason = "room closed"
+                # Gone from the listing: aged out of the closed window, or deleted outright.
+                reason = "aged out or removed"
             else:
                 lost = (prev.hashtags - room.hashtags) & watched if prev else set()
                 reason = f"lost {_fmt_tags(frozenset(lost))}" if lost else "no longer watched"
@@ -160,9 +198,10 @@ def diff_rooms(
                     guild_id=guild_id,
                     kind="left",
                     room_id=room_id,
-                    room=room or prev,
+                    room=last_known,
                     matched=prev_match,
                     reason=reason,
+                    closed=is_closed(last_known, now) if last_known else True,
                 )
             )
 
@@ -179,15 +218,20 @@ class LobbyWatcher:
         watched_provider: WatchedProvider,
         on_event: EventSink | None = None,
         interval: float = 60.0,
+        closed_window: int = CLOSED_WINDOW_SECONDS,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self._lobby = lobby
         self._watched = watched_provider
         self._on_event = on_event
         self._interval = interval
+        self._closed_window = closed_window
+        self._clock = clock
         self._task: asyncio.Task | None = None
         # Carried state across polls.
         self._rooms: dict[str, LobbyOpenRoom] = {}
         self._matched: dict[int, set[str]] = {}
+        self._polled_at: int | None = None
 
     def start(self) -> None:
         if self._task is not None and not self._task.done():
@@ -216,19 +260,26 @@ class LobbyWatcher:
             await asyncio.sleep(self._interval)
 
     async def poll_once(self) -> list[WatchEvent]:
-        """Fetch open rooms, diff against the last poll, dispatch and return the events.
+        """Fetch rooms, diff against the last poll, dispatch and return the events.
 
         Only runs the diff for guilds that watch at least one tag, so an all-empty config is a cheap
-        fetch with no work. The carried room map is always refreshed so tag changes are seen.
+        fetch with no work. The carried room map is always refreshed so tag changes are seen. The
+        fetch asks for recently-closed rooms too, which is what keeps a room visible long enough for
+        its archipelago.gg URL to show up after generation.
         """
-        rooms_list = await self._lobby.list_open_rooms()
+        now = int(self._clock())
+        rooms_list = await self._lobby.list_open_rooms(closed_within=self._closed_window)
         curr_rooms = {room.id: room for room in rooms_list}
         watched = {gid: tags for gid, tags in self._watched().items() if tags}
 
-        events, new_matched = diff_rooms(self._rooms, curr_rooms, watched, self._matched)
+        events, new_matched = diff_rooms(
+            self._rooms, curr_rooms, watched, self._matched,
+            now=now, prev_now=self._polled_at,
+        )
 
         self._rooms = curr_rooms
         self._matched = new_matched
+        self._polled_at = now
 
         for event in events:
             handled = await self._dispatch(event)

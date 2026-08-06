@@ -86,10 +86,12 @@ def test_post_carries_the_ap_room_once_it_exists():
     assert "archipelago.gg" not in render_lobby_post(_room(), closed=False)
 
 
-def test_announcement_names_the_room_and_organizer():
+def test_the_room_is_up_message_carries_the_url_and_mentions_nobody():
+    # The organizer is the person who set the URL, so pinging them here reaches only them.
     url = "https://archipelago.gg/room/abc123"
-    body = render_room_announcement(_room(room_url=url), 42)
-    assert url in body and "<@42>" in body
+    body = render_room_announcement(_room(room_url=url))
+    assert url in body
+    assert "<@" not in body
 
 
 # -- forum tag reconciliation -----------------------------------------
@@ -333,3 +335,16 @@ def test_an_empty_description_adds_nothing():
 def test_thread_names_are_not_escaped():
     # A thread's name is plain text to Discord; escaping would show the backslashes.
     assert render_thread_title(_room(name="**Big** Sync"), date_prefix=False) == "**Big** Sync"
+
+
+def test_the_room_name_is_a_heading_on_its_own_line():
+    # Discord only renders `#` as a heading at the start of a line, so the role ping - which sits
+    # above it - must not run into the title.
+    body = render_lobby_post(_room(), closed=False, ping_role_id=77)
+    assert body.splitlines()[:2] == ["<@&77>", "# 📋 Big Sync"]
+    # ...and with no ping the heading is the first line.
+    assert render_lobby_post(_room(), closed=False).startswith("# 📋 Big Sync")
+
+
+def test_the_closed_title_is_a_heading_too():
+    assert render_lobby_post(_room(), closed=True).startswith("# 🔒 Big Sync")

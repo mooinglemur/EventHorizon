@@ -299,8 +299,13 @@ class EventHorizonBot(commands.Bot):
 
         ``entered`` opens (or, after a restart, re-adopts) the thread and pings once; ``updated``
         re-renders the post, re-checks forum tags and announces the archipelago.gg room when it
-        appears; ``left`` marks the post closed - unless the drop is merely a config change (guild
-        stopped watching), which leaves the thread untouched.
+        appears; ``left`` is a last refresh as the room leaves the watch - unless the drop is merely
+        a config change (guild stopped watching), which leaves the thread untouched.
+
+        Whether the post reads as closed comes from ``event.closed`` - the room's own close date -
+        not from which kind of event this is. A room stays in the listing for a day after closing,
+        so it goes on being maintained (a late room URL, a rename) with the post already marked
+        closed.
 
         Returns ``False`` for an ``entered`` the watcher should offer again next poll (the room's
         organizer isn't in the guild yet); see ``lobby_watcher.EventSink``.
@@ -314,12 +319,9 @@ class EventHorizonBot(commands.Bot):
         )
         if event.kind == "entered":
             return await self._open_or_adopt_lobby_thread(event, room)
-        if event.kind == "updated":
-            await self._refresh_lobby_thread(event, room, closed=False)
-        elif event.kind == "left":
-            if event.reason == "no longer watched":
-                return None  # config change, not a room lifecycle change - leave the thread alone
-            await self._refresh_lobby_thread(event, room, closed=True)
+        if event.kind == "left" and event.reason == "no longer watched":
+            return None  # config change, not a room lifecycle change - leave the thread alone
+        await self._refresh_lobby_thread(event, room, closed=event.closed)
         return None
 
     async def _resolve_organizer(
@@ -352,6 +354,15 @@ class EventHorizonBot(commands.Bot):
             # Already have a thread (e.g. a post-restart re-emit) - refresh it instead of opening a
             # duplicate. The UNIQUE(guild_id, lobby_room_id) index also backstops this.
             await self._refresh_lobby_thread(event, room, closed=False, binding=existing)
+            return True
+        if event.closed:
+            # Recently-closed rooms are in the listing so *existing* threads keep being maintained
+            # (see above). Opening a brand-new thread for a room whose signups are already over
+            # would just announce something nobody can join.
+            log.info(
+                "lobby watch [guild %s]: not opening a thread for room %s - it is already closed",
+                event.guild_id, event.room_id,
+            )
             return True
         rule = self._rule_for(event.guild_id, event.matched)
         if rule is None:
@@ -589,19 +600,18 @@ class EventHorizonBot(commands.Bot):
             ping_role_id=binding.ping_role_id,
         )
         if await self._edit_managed_post(binding, body):
+            # Always the last-seen close time, closed or not - it is what the post states.
             await self.store.set_managed_post(
-                binding.thread_id,
-                binding.managed_message_id,
-                None if closed else room.close_date,
+                binding.thread_id, binding.managed_message_id, room.close_date
             )
-        if not closed:
-            await self._sync_thread_title(binding, room)
-            await self._sync_forum_tags(binding, room)
-            await self._sync_room_up_post(binding, room)
-            rule = self._rule_for(event.guild_id, event.matched)
-            await self._sync_announcement(
-                binding, room, rule.ping_role_id if rule else None
-            )
+        # Upkeep runs closed as well as open: the room URL usually appears *after* close, and a
+        # room can be renamed or regenerated in the day it lingers in the listing. Each of these
+        # compares against stored state and no-ops when nothing changed.
+        await self._sync_thread_title(binding, room)
+        await self._sync_forum_tags(binding, room)
+        await self._sync_room_up_post(binding, room)
+        rule = self._rule_for(event.guild_id, event.matched)
+        await self._sync_announcement(binding, room, rule.ping_role_id if rule else None)
 
     async def _sync_thread_title(self, binding: Binding, room: LobbyOpenRoom) -> None:
         """Keep the thread name in step with the room - unless someone has renamed it by hand.
@@ -623,13 +633,13 @@ class EventHorizonBot(commands.Bot):
         if not isinstance(thread, discord.Thread):
             return
         if binding.managed_title is not None and thread.name != binding.managed_title:
+            # ``managed_title`` deliberately keeps the last name the *bot* set, never the human's:
+            # adopting theirs would make the two equal again, and the next rename would sail past
+            # this guard and overwrite them. Leaving it stale is what makes their rename permanent.
             log.info(
                 "lobby watch: thread %s was renamed by hand (%r); leaving the title alone",
                 thread.id, thread.name,
             )
-            # Stop trying on every future edit - the name is theirs now.
-            binding.managed_title = thread.name
-            await self.store.set_managed_title(binding.thread_id, thread.name)
             return
         try:
             await thread.edit(name=desired)
@@ -668,12 +678,16 @@ class EventHorizonBot(commands.Bot):
             await self.store.set_applied_tag_ids(binding.thread_id, binding.applied_tag_ids)
 
     async def _sync_room_up_post(self, binding: Binding, room: LobbyOpenRoom) -> None:
-        """Announce the archipelago.gg room, re-announcing if its URL changed (a regeneration).
+        """Keep the thread's "the room is up" message in step with the lobby's room URL.
 
-        The maintained post already carries the URL, so the announcement exists purely to land in
-        people's feeds - hence exactly one of them, replaced rather than added to.
+        The maintained post already carries the URL, so this message exists purely to land in
+        people's feeds - hence exactly one of them, replaced rather than added to. A URL that
+        *changes* (a regeneration) replaces it; a URL that is *removed* deletes it, rather than
+        leaving a link the lobby no longer advertises. Clearing the stored URL also means re-adding
+        the same one later announces afresh instead of comparing equal and doing nothing.
         """
-        if not room.room_url or room.room_url == binding.room_url:
+        url = room.room_url or None
+        if url == binding.room_url:
             return
         thread = self.get_channel(binding.thread_id) or await self._safe_fetch_channel(
             binding.thread_id
@@ -686,25 +700,35 @@ class EventHorizonBot(commands.Bot):
                 await old.delete()
             except discord.HTTPException as exc:
                 log.debug("lobby watch: old announcement in %s not removed: %s", thread.id, exc)
-        allowed = (
-            discord.AllowedMentions(everyone=False, users=True) if binding.organizer_id
-            else discord.AllowedMentions.none()
-        )
+        if url is None:
+            binding.room_url, binding.room_up_message_id = None, None
+            await self.store.set_room_up_post(binding.thread_id, None, None)
+            log.info(
+                "lobby watch: room %s no longer lists a room URL; announcement withdrawn from "
+                "thread %s", room.id, thread.id,
+            )
+            return
         try:
             message = await thread.send(
-                render_room_announcement(room, binding.organizer_id), allowed_mentions=allowed
+                render_room_announcement(room),
+                allowed_mentions=discord.AllowedMentions.none(),
             )
         except discord.HTTPException as exc:
             log.warning("lobby watch: could not announce the room in %s: %s", thread.id, exc)
             return
-        binding.room_url, binding.room_up_message_id = room.room_url, message.id
-        await self.store.set_room_up_post(binding.thread_id, room.room_url, message.id)
+        binding.room_url, binding.room_up_message_id = url, message.id
+        await self.store.set_room_up_post(binding.thread_id, url, message.id)
         log.info(
-            "lobby watch: announced room %s in thread %s (%s)",
-            room.id, thread.id, room.room_url,
+            "lobby watch: announced room %s in thread %s (%s)", room.id, thread.id, url,
         )
 
     async def _edit_managed_post(self, binding: Binding, body: str) -> bool:
+        """Rewrite the maintained post, skipping the edit when it would change nothing.
+
+        Returns True whenever the post now reads as ``body`` - including the no-op case, so the
+        caller's bookkeeping still runs. A closed room is refreshed on every poll for a day, so
+        the identical-content check is what keeps that from being an edit per minute.
+        """
         thread = self.get_channel(binding.thread_id) or await self._safe_fetch_channel(
             binding.thread_id
         )
@@ -712,6 +736,8 @@ class EventHorizonBot(commands.Bot):
             return False
         try:
             message = await thread.fetch_message(binding.managed_message_id)
+            if message.content == body:
+                return True
             await message.edit(content=body, allowed_mentions=discord.AllowedMentions.none())
             return True
         except discord.HTTPException as exc:

@@ -1,5 +1,5 @@
 from eventhorizon.lobby_api import LobbyOpenRoom
-from eventhorizon.lobby_watcher import LobbyWatcher, diff_rooms
+from eventhorizon.lobby_watcher import CLOSED_WINDOW_SECONDS, LobbyWatcher, diff_rooms
 
 
 def _room(room_id, *tags, name="R", close_date=None, locked=False):
@@ -54,13 +54,55 @@ def test_room_loses_watched_tag():
     assert events[0].room is not None  # still open, carries current data
 
 
-def test_room_closes_while_matching():
+def test_room_leaves_the_listing_entirely():
+    # Aged out of the closed window, or deleted - the diff can't tell the two apart, and by then
+    # the room has long since been marked closed by its close date.
     prev = _by_id(_room("a", "mclabsync"))
-    curr = {}  # room fell off the open list
+    curr = {}
     events, matched = diff_rooms(prev, curr, {100: {"mclabsync"}}, {100: {"a"}})
     assert matched == {}
-    assert [(e.kind, e.reason) for e in events] == [("left", "room closed")]
+    assert [(e.kind, e.reason) for e in events] == [("left", "aged out or removed")]
     assert events[0].room is not None  # last-known data preserved
+
+
+def test_crossing_the_close_date_emits_updated():
+    # Nothing about the room changes at that moment - only the clock - so the transition is found
+    # by comparing the two poll times, not by the room vanishing from the listing.
+    room = _room("a", "mclabsync", close_date=1000)
+    rooms = _by_id(room)
+    events, _ = diff_rooms(rooms, rooms, {100: {"mclabsync"}}, {100: {"a"}},
+                           now=1001, prev_now=999)
+    assert [(e.kind, e.reason, e.closed) for e in events] == [("updated", "closed", True)]
+
+    # Still open on both polls: no event.
+    events, _ = diff_rooms(rooms, rooms, {100: {"mclabsync"}}, {100: {"a"}},
+                           now=999, prev_now=998)
+    assert events == []
+
+    # Already closed on both polls: no event either - it is reported once, not every minute.
+    events, _ = diff_rooms(rooms, rooms, {100: {"mclabsync"}}, {100: {"a"}},
+                           now=2000, prev_now=1500)
+    assert events == []
+
+
+def test_reopening_a_room_emits_updated():
+    prev = _by_id(_room("a", "mclabsync", close_date=1000))
+    curr = _by_id(_room("a", "mclabsync", close_date=9000))
+    events, _ = diff_rooms(prev, curr, {100: {"mclabsync"}}, {100: {"a"}},
+                           now=2000, prev_now=1999)
+    kinds = [(e.kind, e.closed) for e in events]
+    assert kinds == [("updated", False)]
+    assert "reopened" in events[0].reason
+
+
+def test_events_carry_the_rooms_closed_state():
+    closed = _by_id(_room("a", "mclabsync", close_date=100))
+    events, _ = diff_rooms({}, closed, {100: {"mclabsync"}}, {}, now=500)
+    assert [(e.kind, e.closed) for e in events] == [("entered", True)]
+
+    still_open = _by_id(_room("a", "mclabsync", close_date=900))
+    events, _ = diff_rooms({}, still_open, {100: {"mclabsync"}}, {}, now=500)
+    assert [(e.kind, e.closed) for e in events] == [("entered", False)]
 
 
 def test_guild_starts_watching_already_open_room():
@@ -117,9 +159,11 @@ class _FakeLobby:
     def __init__(self, rooms):
         self._rooms = rooms
         self.calls = 0
+        self.closed_within = None
 
-    async def list_open_rooms(self):
+    async def list_open_rooms(self, closed_within=0):
         self.calls += 1
+        self.closed_within = closed_within
         return self._rooms
 
 
@@ -193,3 +237,26 @@ def test_content_edits_emit_updated():
     ):
         events, _ = diff_rooms(prev, curr, {100: {"mclabsync"}}, {100: {"a"}})
         assert [e.kind for e in events] == ["updated"], curr
+
+
+async def test_the_poll_asks_for_recently_closed_rooms():
+    # Without the window a room drops out of the listing exactly when its room URL is about to
+    # appear, which is the whole reason the lobby grew this parameter.
+    lobby = _FakeLobby([_room("a", "mclabsync")])
+    watcher = LobbyWatcher(
+        lobby=lobby, watched_provider=lambda: {100: {"mclabsync"}}, interval=0
+    )
+    await watcher.poll_once()
+    assert lobby.closed_within == CLOSED_WINDOW_SECONDS == 24 * 60 * 60
+
+
+async def test_a_room_closing_between_polls_is_reported_once():
+    clock = iter([1000, 1001, 1002])
+    lobby = _FakeLobby([_room("a", "mclabsync", close_date=1001)])
+    watcher = LobbyWatcher(
+        lobby=lobby, watched_provider=lambda: {100: {"mclabsync"}},
+        interval=0, clock=lambda: next(clock),
+    )
+    assert [(e.kind, e.closed) for e in await watcher.poll_once()] == [("entered", False)]
+    assert [(e.kind, e.closed) for e in await watcher.poll_once()] == [("updated", True)]
+    assert await watcher.poll_once() == []   # closed stays closed, silently

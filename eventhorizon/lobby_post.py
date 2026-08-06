@@ -208,12 +208,16 @@ def render_lobby_post(
     """
     name = safe_title(room.name or "Archipelago lobby room")
     lines = [f"<@&{ping_role_id}>"] if ping_role_id else []
-    lines.append(f"🔒 **{name}** - this lobby has **closed**." if closed else f"📋 **{name}**")
+    # A heading, so the room name reads as the thread's title. It must be its own line, which
+    # it is - any role mention sits on the line above.
+    lines.append(
+        f"# 🔒 {name} - this lobby has **closed**." if closed else f"# 📋 {name}"
+    )
     if organizer_id:
         lines.append(f"Organizer: <@{organizer_id}>")
     lines.append(f"🔗 <{room_page_url(lobby_base_url, room.id)}>")
     if room.room_url:
-        lines.append(f"🎲 Room: <{room.room_url}>")
+        lines.append(f"🎮 Room: <{room.room_url}>")
     if room.hashtags:
         lines.append("Tags: " + " ".join(f"`#{t}`" for t in sorted(room.hashtags)))
     if room.close_date:
@@ -245,10 +249,11 @@ def render_description(description: str | None) -> str:
     return ">>> " + safe_description(text)
 
 
-def render_room_announcement(room: LobbyOpenRoom, organizer_id: int | None = None) -> str:
+def render_room_announcement(room: LobbyOpenRoom) -> str:
     """The one-off "the room is up" message, posted separately so it lands in people's feeds.
 
-    Re-posted (old one deleted) if the URL changes, e.g. after a regeneration.
+    Re-posted (old one deleted) if the URL changes, e.g. after a regeneration. Nobody is mentioned:
+    the only person a mention could reach here is the organizer, and setting the room URL on the
+    lobby is what triggered this message in the first place.
     """
-    who = f" <@{organizer_id}>" if organizer_id else ""
-    return f"🎲 **The Archipelago room is up!**{who}\n{room.room_url}"
+    return f"🎮 **The Archipelago room is up!**\n{room.room_url}"

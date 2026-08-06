@@ -178,8 +178,25 @@ explicit: the watcher only records a room as handled when the handler accepts it
 message in the thread *and* folds the link into the maintained post - one announcement, no second
 pinned message. If the URL changes (a regeneration), the old announcement is deleted and re-posted.
 The link is read from the lobby's dedicated **Room URL** setting when the API serializes it
-(`room_url`; see the lobby-side note below), and until then from an `archipelago.gg/room/…` link in
-the room's description.
+(`room_url`), and until then from an `archipelago.gg/room/…` link in the room's description.
+
+Seeing it at all depends on **the lobby closing a room before generation runs**, which would put
+the URL beyond the poll's reach. The bot therefore polls with `?closed_within=86400`, so a room
+stays in the listing for a **day past its close date** and its URL, a rename, or a regeneration
+onto a different URL all arrive as ordinary `updated` events. After that day the room leaves for
+good.
+
+Because closed rooms are in the listing, **closure is read from the room's own close date**
+(`close_date <= now`) rather than inferred from the room disappearing — absence conflates "closed",
+"deleted" and "aged out". Crossing that date emits an `updated` (no field changes at that moment,
+only the clock, so the watcher compares the two poll times to spot it), and the post is marked
+closed from then on while upkeep continues. The one thing closure does change is that a room which
+is *already* closed never gets a **new** thread opened for it — there'd be nothing to join — though
+a thread that already exists goes on being maintained.
+
+Every upkeep step compares against stored state and no-ops when nothing changed, including the
+maintained post, which is only edited when its rendered content actually differs. That matters
+because a closed room is refreshed every poll for a day.
 
 **Untrusted room text.** A lobby room's name and description are written by whoever created the
 room, and the bot repeats them into Discord, so both are treated as hostile input:

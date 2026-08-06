@@ -131,3 +131,36 @@ async def test_room_url_prefers_the_api_field_then_the_description():
     assert rooms["u1"].room_url == "https://archipelago.gg/room/from-field"
     assert rooms["u2"].room_url == "https://archipelago.gg/room/pasted"
     assert rooms["u3"].room_url is None
+
+
+async def test_closed_within_is_sent_to_the_lobby():
+    seen = {}
+
+    def handler(request):
+        seen["query"] = dict(request.url.params)
+        return httpx.Response(200, json={"rooms": []})
+
+    client = _client_with(handler)
+    await client.list_open_rooms(closed_within=86400)
+    assert seen["query"] == {"closed_within": "86400"}
+    # Omitted entirely when zero, so the endpoint keeps its plain open-rooms meaning.
+    await client.list_open_rooms()
+    assert seen["query"] == {}
+    await client.close()
+
+
+async def test_get_room_returns_only_what_it_is_used_for():
+    """Room *tracking* goes through the listing; this endpoint answers host/port and slots."""
+    def handler(request):
+        assert request.url.path == "/api/room/u1"
+        return httpx.Response(200, json={
+            "id": "u1", "name": "Big Sync", "author_id": 42,
+            "server_info": {"host": "h", "port": 1},
+            "yamls": [{"player_name": "Zelda", "owner_id": 42}],
+        })
+
+    client = _client_with(handler)
+    room = await client.get_room("u1")
+    await client.close()
+    assert room.server_info.host == "h" and room.server_info.port == 1
+    assert room.suggest_slot_name() == "Zelda"

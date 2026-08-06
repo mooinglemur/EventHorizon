@@ -96,6 +96,14 @@ class LobbyYaml:
 
 @dataclass
 class LobbyRoom:
+    """One room from ``GET /api/room/<uuid>``, fetched on demand rather than polled.
+
+    Used for the two things the listing can't answer: the room's current host/port (``server_info``)
+    and its YAML submissions (the ``/ap slot`` suggestion). Room *tracking* goes through the
+    listing, which computes hashtags server-side - deliberately, so there is only one implementation
+    of that rule and it is the lobby's.
+    """
+
     id: str
     name: str | None
     server_info: ServerInfo | None
@@ -208,15 +216,21 @@ class LobbyClient:
             yamls=yamls,
         )
 
-    async def list_open_rooms(self) -> list[LobbyOpenRoom]:
-        """List currently-open lobby rooms (admin-guarded ``GET /api/rooms``).
+    async def list_open_rooms(self, closed_within: int = 0) -> list[LobbyOpenRoom]:
+        """List open lobby rooms (admin-guarded ``GET /api/rooms``).
+
+        ``closed_within`` additionally returns rooms that closed within that many seconds - the
+        lobby closes a room before generation runs, so this is how a room stays visible long enough
+        for its archipelago.gg URL to appear. The lobby clamps the window server-side; 0 means open
+        rooms only.
 
         Requires the admin API key: without it the lobby redirects to login (HTTP 303) rather than
         returning JSON, so any non-200 is treated as an error. Redirects are NOT followed (httpx
         default), so a missing/bad key surfaces here instead of silently fetching an HTML page.
         """
+        params = {"closed_within": closed_within} if closed_within else None
         try:
-            resp = await self._http.get("/api/rooms")
+            resp = await self._http.get("/api/rooms", params=params)
         except httpx.HTTPError as exc:
             raise LobbyApiError(f"lobby GET /api/rooms failed: {exc}") from exc
         if resp.status_code != 200:

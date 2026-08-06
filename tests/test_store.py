@@ -115,9 +115,9 @@ async def test_auto_thread_linkage_and_reverse_lookup(store):
     assert await store.get_by_lobby_room(100, "uuid-missing") is None
 
     # lifecycle setter updates the maintained post + close time in place.
-    await store.set_managed_post(1, message_id=888, close_at=None)
+    await store.set_managed_post(1, message_id=888, close_at=1784000000)
     refreshed = await store.get_by_lobby_room(100, "uuid-a")
-    assert refreshed.close_at is None and refreshed.managed_message_id == 888
+    assert refreshed.close_at == 1784000000 and refreshed.managed_message_id == 888
 
 
 async def test_auto_thread_upkeep_fields(store):
@@ -164,3 +164,14 @@ async def test_announce_channel_setting(store):
     # Clearing drops the guild from the map rather than storing a bogus channel.
     await store.set_announce_channel(100, None)
     assert await store.get_all_announce_channels() == {200: 888}
+
+
+async def test_reverse_lookup_finds_a_closed_rooms_thread(store):
+    # Closed rooms keep arriving through the listing for a day, so the adopt path has to keep
+    # resolving them to their existing thread rather than opening a second one.
+    await store.upsert(Binding(
+        thread_id=1, guild_id=100, source=Source.LOBBY, lobby_room_id="uuid-a",
+        auto_created=True, managed_message_id=888, close_at=1_000_000,
+    ))
+    got = await store.get_by_lobby_room(100, "uuid-a")
+    assert got is not None and got.thread_id == 1
