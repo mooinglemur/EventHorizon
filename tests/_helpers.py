@@ -22,22 +22,44 @@ def free_port() -> int:
 
 @contextlib.asynccontextmanager
 async def fake_ap_server(
-    port: int, *, players_reply: str = "Players (1): Zelda", login_reply: str = "ok"
+    port: int,
+    *,
+    players_reply: str = "Players (1): Zelda",
+    login_reply: str = "ok",
+    checksums: dict | None = None,
+    players: list | None = None,
+    slot_info: dict | None = None,
+    data_package: dict | None = None,
 ):
     """Minimal MultiServer: greets, accepts any Connect, answers admin login/players.
 
-    Yields a dict capturing what it received (``connect`` packet, ``login`` text). Pass
-    ``login_reply="Password incorrect"`` for a room that refuses the admin password.
+    Yields a dict capturing what it received (``connect`` packet, ``login`` text, and the list of
+    ``data_package_requests`` - the games asked for, so a test can prove a cached game wasn't
+    refetched). Pass ``login_reply="Password incorrect"`` for a room that refuses the admin
+    password, and ``checksums``/``players``/``slot_info``/``data_package`` to give the room some
+    games and people.
     """
-    captured: dict = {}
+    captured: dict = {"data_package_requests": []}
+    room_info = {"cmd": "RoomInfo", "games": [], "tags": []}
+    if checksums:
+        room_info["datapackage_checksums"] = checksums
+    connected = {"cmd": "Connected", "slot": 0, "players": players or []}
+    if slot_info:
+        connected["slot_info"] = slot_info
 
     async def handler(ws):
         try:
-            await ws.send(json.dumps([{"cmd": "RoomInfo", "games": [], "tags": []}]))
+            await ws.send(json.dumps([room_info]))
             captured["connect"] = json.loads(await ws.recv())[0]
-            await ws.send(json.dumps([{"cmd": "Connected", "slot": 0, "players": []}]))
+            await ws.send(json.dumps([connected]))
             async for raw in ws:
                 pkt = json.loads(raw)[0]
+                if pkt.get("cmd") == "GetDataPackage":
+                    wanted = pkt.get("games") or []
+                    captured["data_package_requests"].append(list(wanted))
+                    games = {g: (data_package or {}).get(g, {}) for g in wanted}
+                    await ws.send(json.dumps([{"cmd": "DataPackage", "data": {"games": games}}]))
+                    continue
                 if pkt.get("cmd") != "Say":
                     continue
                 text = pkt["text"]

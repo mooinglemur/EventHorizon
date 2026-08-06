@@ -7,6 +7,7 @@ import json
 import websockets
 
 from eventhorizon.archipelago.client import AdminAuthError, RoomClient, RoomConnectError
+from eventhorizon.archipelago.datapackage import DataPackageStore
 from tests._helpers import fake_ap_server, free_port
 
 
@@ -180,3 +181,132 @@ async def test_login_on_a_dead_connection_is_an_error():
         pass
     else:
         raise AssertionError("must not pretend to log in without a connection")
+
+
+# -- room metadata and the data package --------------------------------
+
+ROOM = {
+    "checksums": {"OoT": "v1"},
+    "players": [{"team": 0, "slot": 1, "name": "P1", "alias": "Zelda"},
+                {"team": 0, "slot": 2, "name": "Link"}],
+    "slot_info": {"1": {"game": "OoT"}, "2": {"game": "OoT"}},
+    "data_package": {"OoT": {"item_name_to_id": {"Progressive Sword": 60022},
+                             "location_name_to_id": {"Kokiri Chest": 67001}}},
+}
+
+
+def _client(port, store=None):
+    return RoomClient(host="localhost", port=port, connect_password=None, admin_password=None,
+                      slot_name="Bot", uuid="u", data_package=store)
+
+
+async def test_the_handshake_learns_who_the_slots_are():
+    port = free_port()
+    async with fake_ap_server(port, **ROOM):
+        client = _client(port)
+        await client.connect_and_login()
+        assert client.names.players == {1: "Zelda", 2: "Link"}
+        assert client.names.slot_games == {1: "OoT", 2: "OoT"}
+        await client.close()
+
+
+async def test_the_data_package_is_fetched_and_resolves_a_feed_line():
+    port = free_port()
+    relayed = []
+
+    async def relay(event):
+        relayed.append(event.text)
+
+    async with fake_ap_server(port, **ROOM) as captured:
+        client = RoomClient(host="localhost", port=port, connect_password=None,
+                            admin_password=None, slot_name="Bot", uuid="u", on_feed=relay)
+        await client.connect_and_login()
+        assert captured["data_package_requests"] == [["OoT"]]
+        # A line that would otherwise read "1 sent 60022 to 2 (67001)".
+        await client._dispatch({
+            "cmd": "PrintJSON", "type": "Hint",
+            "data": [{"type": "player_id", "text": "1"}, {"text": " sent "},
+                     {"type": "item_id", "text": "60022", "player": 1}, {"text": " to "},
+                     {"type": "player_id", "text": "2"}, {"text": " ("},
+                     {"type": "location_id", "text": "67001", "player": 1}, {"text": ")"}],
+        })
+        assert relayed == ["Zelda sent Progressive Sword to Link (Kokiri Chest)"]
+        await client.close()
+
+
+async def test_a_cached_game_is_not_refetched():
+    """The point of the shared store: fifty threads on one sync fetch each game once between them."""
+    store = DataPackageStore()
+    first, second = free_port(), free_port()
+    async with fake_ap_server(first, **ROOM) as cap_a:
+        client = _client(first, store)
+        await client.connect_and_login()
+        await client.close()
+    assert cap_a["data_package_requests"] == [["OoT"]]
+
+    async with fake_ap_server(second, **ROOM) as cap_b:
+        client = _client(second, store)
+        await client.connect_and_login()
+        assert cap_b["data_package_requests"] == [], "already cached under that checksum"
+        assert client.names.item_name(60022, 1) == "Progressive Sword"
+        await client.close()
+
+
+async def test_a_changed_checksum_is_refetched():
+    store = DataPackageStore()
+    first, second = free_port(), free_port()
+    async with fake_ap_server(first, **ROOM):
+        client = _client(first, store)
+        await client.connect_and_login()
+        await client.close()
+
+    bumped = {**ROOM, "checksums": {"OoT": "v2"}}
+    async with fake_ap_server(second, **bumped) as cap:
+        client = _client(second, store)
+        await client.connect_and_login()
+        assert cap["data_package_requests"] == [["OoT"]], "a new checksum is a new game version"
+        await client.close()
+
+
+async def test_a_room_with_no_games_asks_for_nothing():
+    port = free_port()
+    async with fake_ap_server(port) as captured:
+        client = _client(port)
+        await client.connect_and_login()
+        assert captured["data_package_requests"] == []
+        await client.close()
+
+
+async def test_the_room_is_joined_even_if_the_data_package_never_arrives():
+    """Presentation, not function: raw ids beat refusing to follow the room at all."""
+    port = free_port()
+    # The server offers a game but returns nothing useful for it.
+    async with fake_ap_server(port, checksums={"OoT": "v1"}, data_package={}):
+        client = _client(port)
+        await client.connect_and_login()
+        assert client.connected
+        assert client.names.item_name(60022, 1) is None
+        await client.close()
+
+
+async def test_admin_command_output_is_resolved_too():
+    """Command replies carry the same id segments; capture shouldn't be the one path showing digits."""
+    port = free_port()
+    async with fake_ap_server(port, **ROOM):
+        client = RoomClient(host="localhost", port=port, connect_password=None,
+                            admin_password="adminpw", slot_name="Bot", uuid="u")
+        await client.connect_and_login()
+        loop = asyncio.create_task(client.run_forever())
+        try:
+            client._capture = []
+            await client._dispatch({
+                "cmd": "PrintJSON", "type": "AdminCommandResult",
+                "data": [{"type": "item_id", "text": "60022", "player": 1},
+                         {"text": " -> "}, {"type": "player_id", "text": "2"}],
+            })
+            assert client._capture == ["Progressive Sword -> Link"]
+        finally:
+            await client.close()
+            loop.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await loop

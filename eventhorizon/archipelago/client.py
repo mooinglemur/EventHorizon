@@ -23,6 +23,7 @@ import websockets
 from websockets.exceptions import ConnectionClosed
 
 from . import protocol
+from .datapackage import DataPackageStore, NameIndex
 from .protocol import FeedEvent
 
 log = logging.getLogger(__name__)
@@ -52,6 +53,7 @@ class RoomClient:
         slot_name: str,
         uuid: str,
         on_feed: FeedCallback | None = None,
+        data_package: DataPackageStore | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -60,6 +62,11 @@ class RoomClient:
         self._slot_name = slot_name
         self._uuid = uuid
         self._on_feed = on_feed
+        # Shared across every room, so a game's tables are fetched once for the whole bot.
+        self._data_package = data_package if data_package is not None else DataPackageStore()
+        # Who the slots are and what they play - filled in during the handshake, then used to turn
+        # the numbers in PrintJSON into names.
+        self.names = NameIndex()
 
         self._ws: websockets.WebSocketClientProtocol | None = None
         # When set, incoming PrintJSON text is appended here instead of relayed (command capture).
@@ -105,7 +112,8 @@ class RoomClient:
 
     async def _handshake(self) -> None:
         # Server greets with RoomInfo; we reply with Connect and expect Connected.
-        await self._expect_cmd("RoomInfo")
+        room_info = await self._expect_cmd("RoomInfo")
+        checksums = protocol.room_metadata(room_info)
         await self._send(
             protocol.connect_packet(
                 name=self._slot_name, password=self._connect_password, uuid=self._uuid
@@ -115,6 +123,36 @@ class RoomClient:
         if packet["cmd"] == "ConnectionRefused":
             errors = packet.get("errors", [])
             raise RoomConnectError(f"connection refused: {', '.join(errors) or 'unknown'}")
+        self.names.players, self.names.slot_games = protocol.slot_maps(packet)
+        await self._load_data_package(checksums)
+
+    async def _load_data_package(self, checksums: dict[str, str]) -> None:
+        """Fill ``names.games`` from the cache, asking the server only for what's missing.
+
+        Best-effort by design: this is presentation, and a room whose tables we can't get is still
+        worth relaying with raw ids. Any failure here leaves us connected.
+        """
+        for game, checksum in checksums.items():
+            cached = self._data_package.get(game, checksum)
+            if cached is not None:
+                self.names.games[game] = cached
+        wanted = self._data_package.missing(checksums)
+        if not wanted:
+            return
+        log.info("fetching data package for %s from %s:%s", ", ".join(wanted), self.host, self.port)
+        try:
+            await self._send(protocol.get_data_package_packet(wanted))
+            packet = await self._read_until({"DataPackage"})
+        except (TimeoutError, OSError, ConnectionClosed) as exc:
+            log.warning("data package fetch failed (ids will show as numbers): %s", exc)
+            return
+        games = (packet.get("data") or {}).get("games")
+        if not isinstance(games, dict):
+            log.warning("data package reply had no games; ids will show as numbers")
+            return
+        for game, raw in games.items():
+            if isinstance(game, str) and game in checksums:
+                self.names.games[game] = self._data_package.put(game, checksums[game], raw)
 
     async def _try_admin_login(self, *, pump: bool) -> None:
         """Best-effort ``!admin login`` during connect. Records why it didn't happen, never raises."""
@@ -172,12 +210,12 @@ class RoomClient:
             return
         if self._capture is not None:
             # Capturing an admin command's reply - keep it plain text, don't relay.
-            text = protocol.render_printjson(packet)
+            text = protocol.render_printjson(packet, self.names)
             if text:
                 self._capture.append(text)
             return
         if self._on_feed is not None:
-            event = protocol.parse_feed_event(packet)
+            event = protocol.parse_feed_event(packet, self.names)
             if event is not None:
                 await self._on_feed(event)
 

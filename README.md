@@ -10,10 +10,29 @@ There is no Archipelago admin REST API. EventHorizon connects to a room's MultiS
 WebSocket as a `TextOnly` spectator, authenticates with `!admin login <server_password>`, and then
 proxies admin actions (`/release`, `/send`, `/hint`, `/option`, …) as `!admin /...` commands. It can
 optionally relay the room's activity feed into the thread - off by default. `/ap feed` filters what's
-shown, either via a quick `preset` (`all`, `no-filler`, `progression`, `no-commands`, `no-chat`,
-`chat-only`) or composable per-category toggles (`items`, `hints`, `chat`, `joins`, `progress`,
-`commands`) plus an `item_level` (`all`/`no_filler`/`progression`). This works for both
+shown, either via a quick `preset` (`all`, `no-commands`, `no-chat`, `chat-only`, `progress-only`)
+or composable per-category toggles (`chat`, `joins`, `progress`, `commands`). This works for both
 archipelago.gg-hosted and self-hosted rooms.
+
+**Items and hints are never relayed** - unselectable rather than off by default, since both are
+reachable through the `other` catch-all that whole-feed presets include. Each has its own reason:
+
+- **items** - one event per check. A busy multiworld emits thousands over a run, well past Discord's
+  rate limits and unreadable in a thread even if they fit.
+- **hints** - the server sends hint messages only to the slots a hint *concerns*, so a spectator
+  sees whichever slice happens to belong to the slot it rides on. Seeing them all would mean
+  subscribing to `_read_hints_<team>_<slot>` for every slot, re-subscribing on every connect (the
+  server holds those registrations weakly, per connection) and de-duplicating whole-list snapshots.
+  An arbitrary partial subset is worse than none, so the bot relays neither.
+
+**Names, not numbers.** A room's messages identify players, items and locations by id, so a raw
+relay reads `1 said …` or `3 → 7: 60022`. The bot resolves those: slots come from the `Connected`
+handshake (preferring a player's **alias**), and item/location tables come from the server's
+**data package**, cached by `(game, checksum)` - a content address, so a cache hit is always current.
+One store is shared by every room and persisted under the data dir, so a game's tables are fetched
+once for the whole bot and survive restarts. Anything unresolvable keeps its number rather than
+costing the line. With items and hints dropped, the slot names carry chat/joins/progress, and the
+item and location tables are what make `!admin` output (`/send`, `/hint`, `/release`) readable.
 
 Connections are **lazy**: the bot connects to a room on demand, stays connected while the feed
 flows, and goes dormant when the server drops it. **Both edges are announced in the thread**, so a
@@ -335,6 +354,9 @@ Log* permission so it can auto-detect who added it.
 - **Encryption key** (`fernet.key`, for stored room passwords) lives in `EVENTHORIZON_DATA_DIR`
   (default `./data`), generated on first run (mode `0600`). Set `FERNET_KEY` in the environment to
   hold it outside that directory instead.
+- **Data package cache** (`datapackage/`, under the same data dir) holds each game's item and
+  location tables keyed by `(game, checksum)`. Pure cache - safe to delete, and refilled from the
+  servers on the next connect; it exists so a restart doesn't refetch tables that never change.
 
 Back up both `./pgdata` and `./data` (or the DB + the key). Schema is created automatically on
 startup from `_SCHEMA`. There are **no migrations** while this is pre-deployment: schema changes go

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
+from pathlib import Path
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 from discord.utils import escape_mentions
 
+from .archipelago.datapackage import DataPackageStore
 from .archipelago.resolver import Resolver
 from .archipelago.supervisor import Supervisor
 from .config import Config
@@ -67,6 +69,8 @@ class EventHorizonBot(commands.Bot):
             resolver=self.resolver,
             feed_sink=self._relay_to_thread,
             status_sink=self._relay_to_thread,
+            # Persisted under the data dir so a restart doesn't refetch every game's tables.
+            data_package=DataPackageStore(Path(config.data_dir) / "datapackage"),
         )
         self.lobby_watcher = LobbyWatcher(
             lobby=self.lobby,

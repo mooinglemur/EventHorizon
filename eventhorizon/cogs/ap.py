@@ -405,32 +405,25 @@ class APCog(commands.Cog):
     @ap.command(name="feed", description="Set/adjust what room activity is relayed into this thread.")
     @app_commands.describe(
         preset="Quick preset (overrides the per-category toggles below)",
-        items="Relay item send/receive events",
-        hints="Relay hints",
         chat="Relay chat",
         joins="Relay joins/leaves",
         progress="Relay goals/releases/collects",
         commands="Relay command/server output",
-        item_level="For item events, which item importance to include",
     )
     @app_commands.choices(
         preset=[app_commands.Choice(name=label, value=value)
                 for value, label in feed.PRESET_CHOICES],
-        item_level=[app_commands.Choice(name=label, value=value)
-                    for value, label in feed.ITEM_LEVEL_CHOICES],
     )
     async def feed(
         self,
         interaction: discord.Interaction,
         preset: app_commands.Choice[str] | None = None,
-        items: bool | None = None,
-        hints: bool | None = None,
         chat: bool | None = None,
         joins: bool | None = None,
         progress: bool | None = None,
         commands: bool | None = None,
-        item_level: app_commands.Choice[str] | None = None,
     ) -> None:
+        """No toggles for items or hints: they are unrelayable, not merely off - see ``feed``."""
         thread = await _require_thread(interaction)
         if thread is None:
             return
@@ -442,13 +435,12 @@ class APCog(commands.Cog):
             )
             return
 
-        toggles = {"items": items, "hints": hints, "chat": chat, "joins": joins,
-                   "progress": progress, "commands": commands}
+        toggles = {"chat": chat, "joins": joins, "progress": progress, "commands": commands}
         specified = {cat: on for cat, on in toggles.items() if on is not None}
 
         if preset is not None:
             new_mode = preset.value
-        elif not specified and item_level is None:
+        elif not specified:
             # Nothing to change - just report the current filter.
             await interaction.response.send_message(
                 f"Current feed filter: **{feed.describe(binding.feed_mode)}**", ephemeral=True
@@ -456,12 +448,10 @@ class APCog(commands.Cog):
             return
         else:
             # Compose on top of the current filter (start from its expanded category set).
-            cats, level = feed.expand(binding.feed_mode)
+            cats = feed.expand(binding.feed_mode)
             for cat, on in specified.items():
                 cats.add(cat) if on else cats.discard(cat)
-            if item_level is not None:
-                level = item_level.value
-            new_mode = feed.to_mode(cats, level)
+            new_mode = feed.to_mode(cats)
 
         await self.bot.store.set_feed_mode(thread.id, new_mode)
         self.bot.supervisor.set_feed_mode(thread.id, new_mode)  # applies live if connected

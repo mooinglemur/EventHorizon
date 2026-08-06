@@ -33,6 +33,7 @@ from collections.abc import Awaitable, Callable
 from ..db import BindingStore, Status
 from . import feed
 from .client import RoomClient, RoomConnectError
+from .datapackage import DataPackageStore
 from .protocol import FeedEvent
 from .resolver import NotYetLive, ResolveError, Resolver
 
@@ -68,11 +69,15 @@ class Supervisor:
         resolver: Resolver,
         feed_sink: FeedSink,
         status_sink: FeedSink | None = None,
+        data_package: DataPackageStore | None = None,
     ) -> None:
         self._store = store
         self._resolver = resolver
         self._feed_sink = feed_sink
         self._status_sink = status_sink
+        # One store for every room: games repeat heavily across a guild's rooms, and their tables
+        # are large and immutable per checksum, so fetching each one once is the whole point.
+        self._data_package = data_package if data_package is not None else DataPackageStore()
         self._conns: dict[int, _ThreadConn] = {}
 
     # -- public API used by cogs -----------------------------------------
@@ -282,6 +287,7 @@ class Supervisor:
                 slot_name=binding.slot_name,
                 uuid=str(uuid.uuid5(_UUID_NS, str(thread_id))),
                 on_feed=lambda event: self._maybe_relay(thread_id, event),
+                data_package=self._data_package,
             )
             try:
                 await client.connect_and_login()

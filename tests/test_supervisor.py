@@ -352,3 +352,22 @@ async def test_a_wrong_late_password_leaves_the_room_joined(store):
     finally:
         await sup.shutdown()
         await resolver.close()
+
+
+async def test_every_room_shares_one_data_package_store(store):
+    """Games repeat across a guild's rooms; fetching each one per thread defeats the cache."""
+    sup, resolver, _box = await _supervisor(store)
+    try:
+        assert sup._data_package is not None
+        clients = []
+        for thread_id, port in ((1, free_port()), (2, free_port())):
+            await store.upsert(Binding(thread_id=thread_id, guild_id=9, source=Source.MANUAL,
+                                       slot_name="Bot", host="localhost", port=port))
+            async with fake_ap_server(port):
+                sup.start(thread_id)
+                assert await _wait(lambda t=thread_id: sup.is_live(t))
+                clients.append(sup._conns[thread_id].client)
+        assert clients[0]._data_package is clients[1]._data_package is sup._data_package
+    finally:
+        await sup.shutdown()
+        await resolver.close()
