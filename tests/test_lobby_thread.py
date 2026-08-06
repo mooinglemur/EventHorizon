@@ -118,6 +118,8 @@ async def bot():
     bot.store.set_room_up_post = AsyncMock()
     bot.store.set_announcement_message = AsyncMock()
     bot.store.set_managed_title = AsyncMock()
+    # The real Supervisor is kept (its wiring is under test); only the connecting is stubbed.
+    bot.supervisor.restart = AsyncMock()
     yield bot
     await bot.lobby.close()
     await bot.resolver.close()
@@ -387,6 +389,32 @@ async def test_a_regenerated_room_replaces_the_old_announcement(bot):
     old.delete.assert_awaited_once()          # exactly one announcement survives
     assert new_url in thread.send.await_args.args[0]
     bot.store.set_room_up_post.assert_awaited_once_with(1234, new_url, 1001)
+    # A new URL is where the host and port come from, so it is a changed binding: reconnect.
+    bot.supervisor.restart.assert_awaited_once_with(1234)
+
+
+async def test_an_unchanged_room_url_does_not_reconnect(bot):
+    # Upkeep runs every poll for a day; only an actual change is a reason to touch the connection.
+    url = "https://archipelago.gg/room/same"
+    thread = _thread()
+    thread.send = AsyncMock()
+    thread.fetch_message = AsyncMock(return_value=_message())
+    bot.get_channel = MagicMock(return_value=thread)
+    await bot._refresh_lobby_thread(
+        _event(_room(room_url=url), kind="updated"), _room(room_url=url),
+        closed=False, binding=_bound(room_url=url, room_up_message_id=999),
+    )
+    bot.supervisor.restart.assert_not_awaited()
+
+
+async def test_connection_state_messages_go_to_the_thread(bot):
+    """The supervisor's status sink must be wired, or both edges are announced into the void."""
+    assert bot.supervisor._status_sink is not None
+    thread = _thread()
+    thread.send = AsyncMock()
+    bot.get_channel = MagicMock(return_value=thread)
+    await bot.supervisor._status_sink(1234, "🔴 Disconnected from the room.")
+    assert "Disconnected" in thread.send.await_args.args[0]
 
 
 async def test_no_announcement_without_a_room_url(bot):

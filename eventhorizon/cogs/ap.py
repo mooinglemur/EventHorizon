@@ -182,7 +182,17 @@ class SlotModal(discord.ui.Modal, title="Set spectator slot name"):
 
 
 class APGroup(app_commands.Group):
+    # Commands anyone in the thread may run, by qualified name so a same-named subcommand in a
+    # nested group can't inherit the exemption. `/ap connect` is a low-stakes retry signal: it can
+    # only ask the bot to do what the next privileged command would make it do anyway, and it
+    # cannot change a binding, read a secret, or touch the room.
+    OPEN_COMMANDS = frozenset({"ap connect"})
+
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        command = interaction.command
+        if command is not None and command.qualified_name in self.OPEN_COMMANDS:
+            log_command(interaction)
+            return True
         if _bot(interaction).is_privileged(interaction.user, interaction.guild_id):
             log_command(interaction)
             return True
@@ -501,6 +511,47 @@ class APCog(commands.Cog):
             "Room **reopened** - it will connect on the next command.", ephemeral=True
         )
 
+    @ap.command(name="connect", description="Ask the bot to (re)connect to this thread's room.")
+    async def connect(self, interaction: discord.Interaction) -> None:
+        """Deliberately open to anyone in the thread (see ``APGroup.OPEN_COMMANDS``).
+
+        The bot never reconnects on its own after a drop, so without this the room stays dormant
+        until someone privileged happens to run a command. Asking it to retry is harmless - it
+        changes nothing and reveals nothing - so it needn't be a privilege.
+        """
+        thread = await _require_thread(interaction)
+        if thread is None:
+            return
+        binding = await self.bot.store.get(thread.id)
+        if binding is None:
+            await interaction.response.send_message(
+                "This thread isn't bound to a room.", ephemeral=True
+            )
+            return
+        if binding.closed:
+            await interaction.response.send_message(
+                "This room is **closed**. Use `/ap open` to reopen it.", ephemeral=True
+            )
+            return
+        if self.bot.supervisor.is_live(thread.id):
+            await interaction.response.send_message("Already connected.", ephemeral=True)
+            return
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        if await self.bot.supervisor.connect_now(thread.id):
+            # The thread has already seen the public "connected" message by now.
+            await interaction.followup.send("Connected.", ephemeral=True)
+        elif not binding.slot_name:
+            await interaction.followup.send(
+                "No spectator slot is set yet - someone needs to run `/ap slot` first.",
+                ephemeral=True,
+            )
+        else:
+            await interaction.followup.send(
+                "Couldn't reach the room. If it isn't hosted yet I'll keep checking; "
+                "otherwise try again once it's up.",
+                ephemeral=True,
+            )
+
     @ap.command(name="unbind", description="Disconnect and forget this thread's room binding.")
     async def unbind(self, interaction: discord.Interaction) -> None:
         thread = await _require_thread(interaction)
@@ -537,14 +588,16 @@ class APCog(commands.Cog):
         if existing and existing.slot_name and not binding.slot_name:
             binding.slot_name = existing.slot_name
         await self.bot.store.upsert(binding)
-        self.bot.supervisor.start(binding.thread_id)
         needs = []
         if not binding.slot_name:
             needs.append("`/ap slot`")
         if not binding.server_password_enc:
             needs.append("`/ap password`")
         hint = f" Next: set {' and '.join(needs)}." if needs else ""
+        # Answer first: the interaction has a 3s window and a restart tears down a live connection.
         await interaction.response.send_message(f"Bound. {note}{hint}", ephemeral=True)
+        # restart, not start: the coordinates just changed, so an existing connection is stale.
+        await self.bot.supervisor.restart(binding.thread_id)
 
     # ================= Access control (guild admins) =================
 

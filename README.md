@@ -15,9 +15,23 @@ shown, either via a quick `preset` (`all`, `no-filler`, `progression`, `no-comma
 `commands`) plus an `item_level` (`all`/`no_filler`/`progression`). This works for both
 archipelago.gg-hosted and self-hosted rooms.
 
-Connections are **lazy**: the bot connects to a room on demand (when a command needs it or you
-configure the thread), stays connected while the feed flows, and goes dormant when the server drops
-it - reconnecting on the next command. On restart it connects to nothing until a command arrives.
+Connections are **lazy**: the bot connects to a room on demand, stays connected while the feed
+flows, and goes dormant when the server drops it. **Both edges are announced in the thread**, so a
+room going quiet is visible rather than silent.
+
+What makes it (re)connect:
+
+- a **binding change** - a rebind (`/ap lobby`/`/ap room`/`/ap bind`), or a new archipelago.gg URL
+  appearing on the lobby room, which is where an auto-thread's host and port come from;
+- any **`/ap` command that talks to the room**, which brings a dormant thread up first;
+- **`/ap connect`** - no arguments, and deliberately open to **anyone in the thread** rather than
+  just privileged roles. It's a low-stakes "please retry" signal: it can only ask the bot to do what
+  the next privileged command would make it do anyway, and it can't change a binding or touch the
+  room.
+
+What does not: **the disconnect itself** (no auto-reconnect, no retry storms), and **restarting the
+bot** - it connects to nothing until asked. A binding that changed while the bot was down still
+comes up, but via the first rule: the watcher notices the new URL on its first poll.
 
 Each thread is bound to a room through one of three sources (highest priority first):
 
@@ -97,10 +111,12 @@ Regenerate either via Developer Portal → OAuth2 → URL Generator if you chang
 
 ## Commands
 
-Binding: `/ap lobby`, `/ap room`, `/ap bind`, `/ap slot`, `/ap password`, `/ap feed`, `/ap status`, `/ap close`, `/ap open`, `/ap unbind`.
+Binding: `/ap lobby`, `/ap room`, `/ap bind`, `/ap slot`, `/ap password`, `/ap feed`, `/ap status`, `/ap connect`, `/ap close`, `/ap open`, `/ap unbind`.
 
 `/ap close` deactivates a room (disconnect + stop reconnecting) while keeping its binding and config;
-`/ap open` reverses it. `/ap unbind` deletes the binding entirely.
+`/ap open` reverses it. `/ap unbind` deletes the binding entirely. **`/ap connect` is the one command
+anyone in the thread may run** - everything else needs a privileged role. It still respects
+`/ap close` and the channel allowlist.
 Admin: `/ap players`, `/ap release`, `/ap send`, `/ap hint`, `/ap option`, `/ap collect`, `/ap say`.
 
 Access control (admins only, under the `/ap access` subgroup): `/ap access admin_add`,

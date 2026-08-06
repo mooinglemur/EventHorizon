@@ -66,6 +66,7 @@ class EventHorizonBot(commands.Bot):
             store=self.store,
             resolver=self.resolver,
             feed_sink=self._relay_to_thread,
+            status_sink=self._relay_to_thread,
         )
         self.lobby_watcher = LobbyWatcher(
             lobby=self.lobby,
@@ -737,6 +738,11 @@ class EventHorizonBot(commands.Bot):
         log.info(
             "lobby watch: announced room %s in thread %s (%s)", room.id, thread.id, url,
         )
+        # A new URL is a changed binding: it is where the host and port come from, so this is the
+        # moment the room becomes reachable (or moved). Also covers a URL set while the bot was
+        # down - the first poll after startup lands here, which is why startup itself needn't.
+        # restart, since a regenerated room may leave the old connection looking healthy.
+        await self.supervisor.restart(binding.thread_id)
 
     async def _edit_managed_post(self, binding: Binding, body: str) -> bool:
         """Rewrite the maintained post, skipping the edit when it would change nothing.

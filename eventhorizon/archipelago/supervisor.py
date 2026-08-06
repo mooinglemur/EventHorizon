@@ -12,6 +12,15 @@ Per-thread lifecycle (persisted status in parentheses):
 Once a room has been live and the server disconnects us, we do NOT auto-reconnect - we stay dormant
 and only reconnect when a command needs the room. Every bring-up re-resolves first, so an async
 room that went idle and re-hosted on a new port is picked up automatically.
+
+What *does* reconnect: a binding change (a new room URL from the lobby, or a (re)bind command), a
+command that talks to the room, and ``/ap connect`` - a deliberately ungated "please retry" signal
+anyone in the thread can send. What does not: the disconnect itself, and bot startup (``rehydrate``
+connects nothing). A binding that changed while the bot was down still comes up, but through the
+first path rather than this one - the watcher notices the new URL on its first poll.
+
+Both edges are announced in the thread once each (``status_sink``), so a room going quiet is
+visible rather than silent.
 """
 
 from __future__ import annotations
@@ -57,10 +66,12 @@ class Supervisor:
         store: BindingStore,
         resolver: Resolver,
         feed_sink: FeedSink,
+        status_sink: FeedSink | None = None,
     ) -> None:
         self._store = store
         self._resolver = resolver
         self._feed_sink = feed_sink
+        self._status_sink = status_sink
         self._conns: dict[int, _ThreadConn] = {}
 
     # -- public API used by cogs -----------------------------------------
@@ -91,6 +102,17 @@ class Supervisor:
             self._start_until_live(thread_id), name=f"ap-bringup-{thread_id}"
         )
 
+    async def restart(self, thread_id: int) -> None:
+        """Drop any existing connection, then bring the thread up again.
+
+        For a binding whose *coordinates changed* - a rebind, or a new room URL. ``start()`` is a
+        no-op while a thread is live, which is right for "make sure it's up" and wrong here: it
+        would leave the thread talking to the room it was bound to before. The teardown is ours, so
+        it announces nothing; the fresh connection announces itself.
+        """
+        await self.stop(thread_id)
+        self.start(thread_id)
+
     async def stop(self, thread_id: int) -> None:
         conn = self._conns.pop(thread_id, None)
         if conn is None:
@@ -117,6 +139,20 @@ class Supervisor:
         if conn is not None:
             conn.feed_mode = mode
 
+    async def connect_now(self, thread_id: int) -> bool:
+        """Try to connect right now and report whether the room ended up live.
+
+        The explicit-request path (``/ap connect``), as against ``start()`` which is fire-and-forget:
+        the caller wants an answer to relay back. A room that simply isn't hosted yet keeps being
+        polled in the background, so "not yet" doesn't mean "and never again".
+        """
+        if await self._try_bring_up(thread_id):
+            return True
+        binding = await self._store.get(thread_id)
+        if binding is not None and not binding.closed and binding.status == Status.PENDING:
+            self.start(thread_id)
+        return False
+
     async def run_admin(self, thread_id: int, command: str) -> str:
         """Run an admin command, connecting on demand if the room is dormant.
 
@@ -136,6 +172,16 @@ class Supervisor:
             await self.stop(thread_id)
 
     # -- internals --------------------------------------------------------
+
+    async def _say(self, thread_id: int, text: str) -> None:
+        """Tell the thread the connection state changed.
+
+        No de-duplication here on purpose: both callers sit on an actual edge - one where the client
+        has just been attached, one where it has just been lost - and a *failed* attempt announces
+        nothing at all. So a room that is simply down never accrues a message per retry.
+        """
+        if self._status_sink is not None:
+            await self._status_sink(thread_id, text)
 
     async def _maybe_relay(self, thread_id: int, event: FeedEvent) -> None:
         """Relay a feed event into the thread if the thread's feed filter passes it."""
@@ -226,10 +272,18 @@ class Supervisor:
             conn.run_task = asyncio.create_task(
                 self._relay_until_drop(thread_id, client), name=f"ap-run-{thread_id}"
             )
+            await self._say(
+                thread_id, f"🟢 Connected to the room (`{resolved.host}:{resolved.port}`)."
+            )
             return True
 
     async def _relay_until_drop(self, thread_id: int, client: RoomClient) -> None:
-        """Relay the room feed until the connection drops, then go dormant (lazy reconnect)."""
+        """Relay the room feed until the connection drops, then go dormant (lazy reconnect).
+
+        Nothing is said when the thread's connection was *torn down* by us - ``stop()`` pops the
+        conn before cancelling, so `/ap close` and bot shutdown fall through the guard below and
+        stay silent. Only the room dropping us is worth announcing.
+        """
         try:
             await client.run_forever()
         finally:
@@ -238,6 +292,11 @@ class Supervisor:
                 conn.client = None
                 await self._store.set_status(thread_id, Status.DISCONNECTED)
                 log.info("thread %s disconnected → dormant (reconnect on demand)", thread_id)
+                await self._say(
+                    thread_id,
+                    "🔴 Disconnected from the room. I won't retry on my own - run `/ap connect` "
+                    "(anyone can) or any `/ap` command that talks to the room.",
+                )
             await client.close()
 
 
