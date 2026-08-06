@@ -56,7 +56,8 @@ class EventHorizonBot(commands.Bot):
         self.watch_rules: dict[int, dict[str, WatchRule]] = {}
         # Per forum channel: Discord forum tag id -> keywords that apply it to an auto-thread.
         self.forum_tag_keywords: dict[int, dict[int, tuple[str, ...]]] = {}
-        self.date_prefix_guilds: set[int] = set()             # guilds prefixing thread names w/ date
+        # The [YYYY-MM-DD] thread-name prefix is on by default; these guilds turned it off.
+        self.date_prefix_off_guilds: set[int] = set()
         # Where a guild announces new rooms (and pings). Unset -> the ping happens in the thread.
         self.announce_channels: dict[int, int] = {}
         self.lobby = LobbyClient(config.lobby_api_base, config.lobby_api_key)
@@ -160,7 +161,7 @@ class EventHorizonBot(commands.Bot):
         self.allowed_channel_ids = await self.store.get_all_allowed_channel_ids()
         self.watch_rules = await self.store.get_all_watch_rules()
         self.forum_tag_keywords = await self.store.get_all_forum_tag_keywords()
-        self.date_prefix_guilds = await self.store.get_all_date_prefix_guilds()
+        self.date_prefix_off_guilds = await self.store.get_date_prefix_off_guilds()
         self.announce_channels = await self.store.get_all_announce_channels()
 
     def is_super_admin(self, member: discord.abc.User) -> bool:
@@ -270,10 +271,14 @@ class EventHorizonBot(commands.Bot):
 
     async def set_date_prefix(self, guild_id: int, enabled: bool) -> None:
         if enabled:
-            self.date_prefix_guilds.add(guild_id)
+            self.date_prefix_off_guilds.discard(guild_id)
         else:
-            self.date_prefix_guilds.discard(guild_id)
+            self.date_prefix_off_guilds.add(guild_id)
         await self.store.set_date_prefix(guild_id, enabled)
+
+    def date_prefix_enabled(self, guild_id: int) -> bool:
+        """On unless the guild opted out - a guild that never configured it still gets dates."""
+        return guild_id not in self.date_prefix_off_guilds
 
     def _active_watched_hashtags(self) -> dict[int, set[str]]:
         """What the watcher polls for: each guild's watched hashtags.
@@ -393,9 +398,7 @@ class EventHorizonBot(commands.Bot):
         announce_to = self._announce_channel_for(event.guild_id)
         thread_role = None if announce_to is not None else role
         tags = self._forum_tags_for(channel, room)
-        title = render_thread_title(
-            room, date_prefix=event.guild_id in self.date_prefix_guilds
-        )
+        title = render_thread_title(room, date_prefix=self.date_prefix_enabled(event.guild_id))
         thread_id, message_id = await self._create_lobby_thread(
             channel, room, thread_role, organizer, tags, title
         )
@@ -622,9 +625,7 @@ class EventHorizonBot(commands.Bot):
         as forum tags. Renaming needs no Manage Threads: the bot created the thread, and Discord
         lets a thread's creator edit its name.
         """
-        desired = render_thread_title(
-            room, date_prefix=binding.guild_id in self.date_prefix_guilds
-        )
+        desired = render_thread_title(room, date_prefix=self.date_prefix_enabled(binding.guild_id))
         if desired == binding.managed_title:
             return
         thread = self.get_channel(binding.thread_id) or await self._safe_fetch_channel(

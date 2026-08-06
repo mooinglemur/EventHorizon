@@ -222,11 +222,26 @@ would just show the backslashes.
 characters with an ellipsis. It goes last because `>>>` quotes everything after it.
 
 **Thread names** track the lobby room's name, and are **kept in step** - if the room is renamed the
-thread follows. With `/ap watch date_prefix on` the name is prefixed with the room's **close date in
-UTC** (`YYYY-MM-DD`), unless the room name already starts with an ISO date (no double-dating) or the
-room has no close date; if the room's closing time is later moved, the prefix is recomputed so it
-never states a date that is no longer true. Renaming works without *Manage Threads* - Discord lets a
-thread's creator edit its name, and the bot created it.
+thread follows. Renaming works without *Manage Threads* - Discord lets a thread's creator edit its
+name, and the bot created it.
+
+Names are prefixed `[YYYY-MM-DD]`. This is **on by default**; `/ap watch date_prefix off` turns it
+off per guild. Which date it states is read off the room name where the organizer already put one
+there - the first of these steps to yield a real date wins:
+
+1. a date at the **very start** of the room name, as `YYYY-MM-DD`, `YYYY/MM/DD` or `YYYY.MM.DD`,
+   optionally in square brackets. That one is the bot's to own: it is **taken out of the thread
+   name** (with its brackets and any `-`/`:` after it) and restated as the prefix;
+2. the same forms written **further into** the name - used, but left exactly where they are;
+3. the same forms with the **leading zeros left off** (`2026-8-9`) - used, left in place;
+4. a bare **day/month pair** (`9-8`, `8/9`, `9-8-26`, `9-8-2026`), read day-first or month-first,
+   whichever lands nearest the close. `Seed 3-1` reads like a date too, so a pair is only believed
+   when it falls **within two days** of the room's close;
+5. otherwise the room's own **close date in UTC**.
+
+If the room's closing time is later moved, a prefix that came from step 5 is recomputed so it never
+states a date that is no longer true. The room name inside the post body is never rewritten by any
+of this - only the thread's name.
 
 The same anti-fighting rule as tags applies: the bot records the name it set and only renames while
 the thread still carries it. **Rename a thread by hand and the bot backs off permanently** - it

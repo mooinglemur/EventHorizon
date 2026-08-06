@@ -104,7 +104,7 @@ async def _list(cog):
 async def test_watch_list_marks_stranded_rules(cog):
     cog.bot.watch_rules = {GUILD: _rules(("sync", FORUM), ("async", 123))}
     cog.bot.allowed_channel_ids = {GUILD: {123}}
-    cog.bot.date_prefix_guilds = set()
+    cog.bot.date_prefix_off_guilds = set()
     reply = await _list(cog)
     assert "`#sync` -> <#900> ⚠️" in reply    # outside the allowlist
     assert "`#async` -> <#123>\n" in reply    # allowed, unmarked
@@ -114,7 +114,7 @@ async def test_watch_list_marks_stranded_rules(cog):
 async def test_watch_list_has_no_marker_when_everything_is_reachable(cog):
     cog.bot.watch_rules = {GUILD: _rules(("sync", FORUM))}
     cog.bot.allowed_channel_ids = {}  # unrestricted
-    cog.bot.date_prefix_guilds = set()
+    cog.bot.date_prefix_off_guilds = set()
     assert "⚠️" not in await _list(cog)
 
 
@@ -177,12 +177,12 @@ async def test_clearing_the_announcement_channel(cog):
 
 async def test_watch_list_shows_the_announcement_channel(cog):
     cog.bot.watch_rules = {GUILD: _rules(("sync", FORUM))}
-    cog.bot.date_prefix_guilds = set()
+    cog.bot.date_prefix_off_guilds = set()
     cog.bot.announce_channels = {GUILD: 777}
     assert "Announcement channel: <#777>" in await _list(cog)
 
 
 async def test_watch_list_says_when_pings_stay_in_thread(cog):
     cog.bot.watch_rules = {GUILD: _rules(("sync", FORUM))}
-    cog.bot.date_prefix_guilds = set()
+    cog.bot.date_prefix_off_guilds = set()
     assert "pinged in the thread" in await _list(cog)

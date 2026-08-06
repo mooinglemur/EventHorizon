@@ -161,7 +161,7 @@ async def test_thread_opens_in_the_hashtags_channel(bot):
 
     channel.create_thread.assert_awaited_once()
     kwargs = channel.create_thread.await_args.kwargs
-    assert kwargs["name"] == "Big Sync"
+    assert kwargs["name"] == "[2026-07-12] Big Sync"
     assert "https://ap-lobby.example/room/uuid-a" in kwargs["content"]
 
     binding = bot.store.upsert.await_args.args[0]
@@ -240,18 +240,25 @@ async def test_tags_mapped_but_since_deleted_are_skipped(bot):
     assert channel.create_thread.await_args.kwargs["applied_tags"] == []
 
 
-async def test_date_prefix_applies_to_the_thread_name(bot):
+async def test_date_prefix_applies_to_the_thread_name_by_default(bot):
+    # No guild config at all: the prefix is on, so the close date leads the thread name.
     channel = _forum_channel()
-    bot.date_prefix_guilds = {GUILD}
     await _run(bot, channel)
-    assert channel.create_thread.await_args.kwargs["name"] == "2026-07-12 Big Sync"
+    assert channel.create_thread.await_args.kwargs["name"] == "[2026-07-12] Big Sync"
 
 
-async def test_date_prefix_is_per_guild(bot):
+async def test_date_prefix_can_be_switched_off_per_guild(bot):
     channel = _forum_channel()
-    bot.date_prefix_guilds = {GUILD + 1}
+    bot.date_prefix_off_guilds = {GUILD}
     await _run(bot, channel)
     assert channel.create_thread.await_args.kwargs["name"] == "Big Sync"
+
+
+async def test_another_guilds_opt_out_does_not_apply(bot):
+    channel = _forum_channel()
+    bot.date_prefix_off_guilds = {GUILD + 1}
+    await _run(bot, channel)
+    assert channel.create_thread.await_args.kwargs["name"] == "[2026-07-12] Big Sync"
 
 
 async def test_missing_channel_opens_nothing(bot):
@@ -328,8 +335,9 @@ def _bound(**kw):
     kw.setdefault("auto_created", True)
     kw.setdefault("managed_message_id", 5678)
     kw.setdefault("organizer_id", ORGANIZER)
-    # Matches what _room() renders, so title upkeep is a no-op unless a test says otherwise.
-    kw.setdefault("managed_title", "Big Sync")
+    # Matches what _room() renders (date prefix on by default), so title upkeep is a no-op
+    # unless a test says otherwise.
+    kw.setdefault("managed_title", "[2026-07-12] Big Sync")
     return Binding(**kw)
 
 
@@ -393,27 +401,26 @@ async def test_no_announcement_without_a_room_url(bot):
 
 async def test_thread_is_renamed_when_the_room_name_changes(bot):
     thread = _thread()
-    thread.name = "Big Sync"
+    thread.name = "[2026-07-12] Big Sync"
     thread.send = AsyncMock()
     await _refresh(bot, _bound(), _room(name="Bigger Sync"), thread)
-    thread.edit.assert_awaited_once_with(name="Bigger Sync")
-    bot.store.set_managed_title.assert_awaited_once_with(1234, "Bigger Sync")
+    thread.edit.assert_awaited_once_with(name="[2026-07-12] Bigger Sync")
+    bot.store.set_managed_title.assert_awaited_once_with(1234, "[2026-07-12] Bigger Sync")
 
 
 async def test_date_prefix_is_refreshed_when_the_close_date_moves(bot):
     """The prefix states the close date - if the room is extended it must not keep lying."""
     thread = _thread()
-    thread.name = "2026-07-12 Big Sync"
+    thread.name = "[2026-07-12] Big Sync"
     thread.send = AsyncMock()
-    bot.date_prefix_guilds = {GUILD}
-    binding = _bound(managed_title="2026-07-12 Big Sync")
+    binding = _bound(managed_title="[2026-07-12] Big Sync")
     await _refresh(bot, binding, _room(close_date=1784000000), thread)  # 2026-07-14
-    thread.edit.assert_awaited_once_with(name="2026-07-14 Big Sync")
+    thread.edit.assert_awaited_once_with(name="[2026-07-14] Big Sync")
 
 
 async def test_an_unchanged_title_is_not_rewritten(bot):
     thread = _thread()
-    thread.name = "Big Sync"
+    thread.name = "[2026-07-12] Big Sync"
     thread.send = AsyncMock()
     await _refresh(bot, _bound(), _room(), thread)
     thread.edit.assert_not_awaited()
@@ -428,7 +435,7 @@ async def test_a_hand_renamed_thread_is_left_alone(bot):
     thread.edit.assert_not_awaited()
     # managed_title keeps the bot's own last title, not theirs - see below for why.
     bot.store.set_managed_title.assert_not_awaited()
-    assert binding.managed_title == "Big Sync"
+    assert binding.managed_title == "[2026-07-12] Big Sync"
 
 
 async def test_a_hand_rename_survives_a_second_room_change(bot):
@@ -447,8 +454,8 @@ async def test_date_prefix_upkeep_is_per_guild(bot):
     thread = _thread()
     thread.name = "Big Sync"
     thread.send = AsyncMock()
-    bot.date_prefix_guilds = {GUILD + 1}  # a different guild has it on
-    await _refresh(bot, _bound(), _room(name="Bigger Sync"), thread)
+    bot.date_prefix_off_guilds = {GUILD}  # this guild opted out; the rename carries no date
+    await _refresh(bot, _bound(managed_title="Big Sync"), _room(name="Bigger Sync"), thread)
     thread.edit.assert_awaited_once_with(name="Bigger Sync")
 
 
@@ -508,7 +515,7 @@ async def test_watch_config_survives_a_restart(bot, store):
     await bot.set_watch_rule(GUILD, WatchRule("sync", FORUM, 77))
     await bot.set_watch_rule(GUILD, WatchRule("async", FORUM))
     await bot.set_forum_tag_keywords(FORUM, 10, ("sync", "weekly sync"))
-    await bot.set_date_prefix(GUILD, True)
+    await bot.set_date_prefix(GUILD, False)  # the opt-out is the part that has to persist
 
     fresh = EventHorizonBot(_config())
     fresh.store = store
@@ -518,7 +525,9 @@ async def test_watch_config_survives_a_restart(bot, store):
             GUILD: {"sync": WatchRule("sync", FORUM, 77), "async": WatchRule("async", FORUM, None)}
         }
         assert fresh.forum_tag_keywords == {FORUM: {10: ("sync", "weekly sync")}}
-        assert fresh.date_prefix_guilds == {GUILD}
+        assert fresh.date_prefix_off_guilds == {GUILD}
+        assert fresh.date_prefix_enabled(GUILD) is False
+        assert fresh.date_prefix_enabled(GUILD + 1) is True  # never configured -> on
         # Both hashtags are polled for; each carries its own destination.
         assert fresh._active_watched_hashtags() == {GUILD: {"sync", "async"}}
     finally:
@@ -671,7 +680,7 @@ async def test_a_hostile_room_name_reaches_discord_defused(bot):
     content = channel.create_thread.await_args.kwargs["content"]
     assert "@everyone" not in content
     # The thread's *name* is plain text to Discord, so it is passed through unescaped.
-    assert channel.create_thread.await_args.kwargs["name"] == "@everyone free stuff"
+    assert channel.create_thread.await_args.kwargs["name"] == "[2026-07-12] @everyone free stuff"
 
 
 async def test_relayed_room_chat_cannot_ping(bot):
@@ -802,7 +811,7 @@ async def test_an_unchanged_closed_room_touches_nothing(bot):
     room = _room(room_url=url)
     binding = _bound(room_url=url)
     thread = _thread()
-    thread.name = "Big Sync"
+    thread.name = "[2026-07-12] Big Sync"
     thread.send = AsyncMock()
     existing = _message()
     existing.content = render_lobby_post(
@@ -864,16 +873,16 @@ async def test_a_room_that_never_had_a_url_is_untouched(bot):
 
 
 async def test_a_room_renamed_after_close_renames_the_thread(bot):
-    binding = _bound()                       # managed_title == "Big Sync"
+    binding = _bound()                       # managed_title == "[2026-07-12] Big Sync"
     thread = _thread()
-    thread.name = "Big Sync"
+    thread.name = "[2026-07-12] Big Sync"
     thread.send = AsyncMock()
     thread.fetch_message = AsyncMock(return_value=_message())
 
     await _closed_refresh(bot, binding, _room(name="Renamed Sync"), thread)
 
-    thread.edit.assert_awaited_once_with(name="Renamed Sync")
-    bot.store.set_managed_title.assert_awaited_once_with(1234, "Renamed Sync")
+    thread.edit.assert_awaited_once_with(name="[2026-07-12] Renamed Sync")
+    bot.store.set_managed_title.assert_awaited_once_with(1234, "[2026-07-12] Renamed Sync")
     # The post shows the name too, so it follows.
     edited = thread.fetch_message.return_value.edit.await_args.kwargs["content"]
     assert "Renamed Sync" in edited

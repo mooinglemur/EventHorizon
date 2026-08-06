@@ -91,12 +91,13 @@ async def test_forum_tag_keywords_roundtrip(store):
 
 
 async def test_date_prefix_flag(store):
-    assert await store.get_all_date_prefix_guilds() == set()
+    # On by default, so what's carried is the opt-outs - a guild with no row at all is enabled.
+    assert await store.get_date_prefix_off_guilds() == set()
     await store.set_date_prefix(100, True)
     await store.set_date_prefix(200, False)
-    assert await store.get_all_date_prefix_guilds() == {100}
-    await store.set_date_prefix(100, False)
-    assert await store.get_all_date_prefix_guilds() == set()
+    assert await store.get_date_prefix_off_guilds() == {200}
+    await store.set_date_prefix(200, True)
+    assert await store.get_date_prefix_off_guilds() == set()
 
 
 async def test_auto_thread_linkage_and_reverse_lookup(store):

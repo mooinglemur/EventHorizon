@@ -132,21 +132,108 @@ def test_reconcile_from_scratch_applies_everything_desired():
 # -- thread title / date prefix ---------------------------------------
 
 
-def test_title_is_the_room_name_by_default():
-    assert render_thread_title(_room(), date_prefix=False) == "Big Sync"
+def _titled(name, close_date=1783832340):
+    return render_thread_title(_room(name=name, close_date=close_date), date_prefix=True)
 
 
-def test_date_prefix_uses_the_utc_close_date():
-    assert render_thread_title(_room(), date_prefix=True) == "2026-07-12 Big Sync"
+def test_title_is_the_room_name_with_the_prefix_off():
+    assert render_thread_title(_room(name="2026-08-15 Big Sync"), date_prefix=False) == (
+        "2026-08-15 Big Sync"
+    )
 
 
-def test_date_prefix_not_doubled_when_the_name_already_has_one():
-    room = _room(name="2026-08-15 Big Sync")
-    assert render_thread_title(room, date_prefix=True) == "2026-08-15 Big Sync"
+# Step 1: a well-formed date at the start is the bot's - it moves into the prefix.
 
 
-def test_date_prefix_skipped_without_a_close_date():
-    assert render_thread_title(_room(close_date=None), date_prefix=True) == "Big Sync"
+def test_a_leading_date_moves_into_the_prefix():
+    assert _titled("2026-08-15 Big Sync") == "[2026-08-15] Big Sync"
+
+
+def test_leading_date_accepts_every_separator_and_brackets():
+    for name in ("2026-08-15", "2026/08/15", "2026.08.15", "[2026-08-15]", "[2026/08/15]"):
+        assert _titled(f"{name} Big Sync") == "[2026-08-15] Big Sync"
+
+
+def test_leading_date_takes_its_trailing_separator_with_it():
+    assert _titled("2026-08-15 - Big Sync") == "[2026-08-15] Big Sync"
+    assert _titled("[2026-08-15]: Big Sync") == "[2026-08-15] Big Sync"
+    assert _titled("2026.08.15 — Big Sync") == "[2026-08-15] Big Sync"
+
+
+def test_a_name_that_is_only_a_date_leaves_no_trailing_space():
+    assert _titled("2026-08-15") == "[2026-08-15]"
+
+
+def test_an_unbalanced_bracket_is_not_a_leading_date():
+    # `[2026-08-15` isn't the step-1 form, so the date is read in place (step 2) and stays put.
+    assert _titled("[2026-08-15 Big Sync") == "[2026-08-15] [2026-08-15 Big Sync"
+
+
+# Step 2: the same form written mid-name is the organiser's text and stays.
+
+
+def test_a_date_inside_the_name_is_used_but_not_removed():
+    assert _titled("Big Sync 2026-08-15") == "[2026-08-15] Big Sync 2026-08-15"
+
+
+def test_an_impossible_date_is_not_a_hit():
+    # 2026-13-45 fails every step, so the close date decides.
+    assert _titled("2026-13-45 Big Sync") == "[2026-07-12] 2026-13-45 Big Sync"
+
+
+def test_the_search_carries_on_past_an_impossible_date():
+    # A step keeps looking after a match that isn't a real date, rather than giving up on the step.
+    assert _titled("2026-13-45 then 2026-08-15") == "[2026-08-15] 2026-13-45 then 2026-08-15"
+
+
+# Step 3: leading zeros left off. Still used, never removed.
+
+
+def test_a_zero_stripped_date_is_used_in_place():
+    assert _titled("2026-8-9 Big Sync") == "[2026-08-09] 2026-8-9 Big Sync"
+    assert _titled("Big Sync 2026/8/9") == "[2026-08-09] Big Sync 2026/8/9"
+
+
+# Step 4: a bare day/month pair, read whichever way lands nearest the close.
+
+
+def test_day_month_pair_is_read_the_way_that_lands_nearest_the_close():
+    # Close is 2026-07-12, so 13-7 is day-first and 7/13 is month-first - both 2026-07-13.
+    assert _titled("13-7 Big Sync") == "[2026-07-13] 13-7 Big Sync"
+    assert _titled("7/13 Big Sync") == "[2026-07-13] 7/13 Big Sync"
+
+
+def test_day_month_pair_accepts_a_written_year():
+    assert _titled("13-7-2026 Big Sync") == "[2026-07-13] 13-7-2026 Big Sync"
+    assert _titled("13-7-26 Big Sync") == "[2026-07-13] 13-7-26 Big Sync"
+
+
+def test_a_day_month_pair_far_from_the_close_is_not_a_date():
+    # `Seed 3-1` reads exactly like a date; the close date wins instead of back-dating six months.
+    assert _titled("Seed 3-1 race") == "[2026-07-12] Seed 3-1 race"
+    assert _titled("Big Sync 13-7-2025") == "[2026-07-12] Big Sync 13-7-2025"
+
+
+def test_a_far_off_pair_does_not_stop_the_search_for_a_near_one():
+    assert _titled("Seed 3-1 on 13-7") == "[2026-07-13] Seed 3-1 on 13-7"
+
+
+def test_a_yearless_pair_can_resolve_into_the_next_year():
+    close = 1798761540  # 2026-12-31 23:59 UTC
+    assert _titled("1-2 New Year", close_date=close) == "[2027-01-02] 1-2 New Year"
+
+
+# Step 5, and the edges.
+
+
+def test_the_close_date_is_the_fallback():
+    assert _titled("Big Sync") == "[2026-07-12] Big Sync"
+
+
+def test_without_a_close_date_only_a_written_date_can_prefix():
+    assert _titled("2026-08-15 Big Sync", close_date=None) == "[2026-08-15] Big Sync"
+    assert _titled("13-7 Big Sync", close_date=None) == "13-7 Big Sync"
+    assert _titled("Big Sync", close_date=None) == "Big Sync"
 
 
 def test_title_is_truncated_to_discords_limit():

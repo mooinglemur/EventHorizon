@@ -9,15 +9,24 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from discord.utils import escape_mentions
 
 from .db import WatchRule
 from .lobby_api import LobbyOpenRoom, room_page_url
 
-# A leading ISO date on a room name, so the date prefix is never doubled up.
-_LEADING_ISO_DATE = re.compile(r"^\s*\d{4}-\d{2}-\d{2}\b")
+# Date forms an organiser may have written into a room name, loosest last. Any of them may be
+# wrapped in square brackets; the conditional `(?(1)\])` keeps the pair balanced, so a stray `[`
+# doesn't count. The `\w` guards stop a date being carved out of a longer run of digits or letters.
+_ISO_STRICT = re.compile(r"(?<!\w)(\[)?(\d{4})([-/.])(\d{2})\3(\d{2})(?(1)\])(?!\w)")
+_ISO_LOOSE = re.compile(r"(?<!\w)(\[)?(\d{4})([-/.])(\d{1,2})\3(\d{1,2})(?(1)\])(?!\w)")
+_DAY_MONTH = re.compile(r"(?<!\w)(\[)?(\d{1,2})([-/.])(\d{1,2})(?:\3(\d{4}|\d{2}))?(?(1)\])(?!\w)")
+# What an organiser tends to put between a leading date and the name proper.
+_LEADING_SEPARATORS = re.compile(r"^[\s\-–—:|.,/]+")
+# A bare `9-8` is a guess: `Seed 9-8` and `best of 3-1` read exactly like one. Only believe it if it
+# lands near the room's close.
+DAY_MONTH_TOLERANCE = timedelta(days=2)
 
 DISCORD_THREAD_NAME_LIMIT = 100
 # Discord allows at most 5 tags applied to a forum thread.
@@ -110,20 +119,91 @@ def reconcile_tags(
     return sorted(final), sorted(added), sorted(removed & current)
 
 
-def utc_date(epoch: int) -> str:
-    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%d")
+def utc_date(epoch: int | None) -> date | None:
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).date() if epoch else None
+
+
+def _valid_date(year: int, month: int, day: int) -> date | None:
+    """The date, or None if those numbers aren't one (`2026-13-45`, `2026-02-30`)."""
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _iso_date(match: re.Match[str]) -> date | None:
+    return _valid_date(int(match[2]), int(match[4]), int(match[5]))
+
+
+def _first_iso_date(pattern: re.Pattern[str], name: str) -> date | None:
+    """The leftmost match of ``pattern`` that is a real date. A match that isn't one is not a hit."""
+    return next((d for m in pattern.finditer(name) if (d := _iso_date(m))), None)
+
+
+def _day_month_date(match: re.Match[str], close: date) -> date | None:
+    """Read a `9-8` / `9-8-26` / `9-8-2026` pair, or None if it can't plausibly be a date.
+
+    Both readings are tried - day-first and month-first - and the one landing nearest the room's
+    close wins. With no year written, the years either side of the close are candidates too, so a
+    December room named `1-2` resolves into January rather than back-dating. Two readings of one
+    pair are a month or more apart, so the tolerance means at most one of them can ever qualify.
+    """
+    a, b, written_year = int(match[2]), int(match[4]), match[5]
+    if written_year is None:
+        years = (close.year - 1, close.year, close.year + 1)
+    else:
+        years = (int(written_year) if len(written_year) == 4 else 2000 + int(written_year),)
+    candidates = [
+        found
+        for year in years
+        for day, month in ((a, b), (b, a))
+        if (found := _valid_date(year, month, day))
+    ]
+    if not candidates:
+        return None
+    best = min(candidates, key=lambda found: abs(found - close))
+    return best if abs(best - close) <= DAY_MONTH_TOLERANCE else None
+
+
+def _title_date(name: str, close: date | None) -> tuple[date | None, str]:
+    """Pick the date to prefix, and hand back the name with a leading date taken out of it.
+
+    Each step is tried in turn and the first one yielding a *valid* date wins:
+
+    1. a well-formed date at the very start - that one is the bot's to own, so it moves out of the
+       name and into the prefix, along with its brackets and any separator trailing it;
+    2. the same form written further in - the organiser's own text, left exactly where it is;
+    3. the same forms with the leading zeros left off (``2026-8-9``);
+    4. a bare day/month pair, read whichever way lands nearest the close (see ``_day_month_date``);
+    5. failing all that, the room's UTC close date says it.
+    """
+    leading = _ISO_STRICT.match(name)
+    if leading and (found := _iso_date(leading)):
+        return found, _LEADING_SEPARATORS.sub("", name[leading.end():])
+    for pattern in (_ISO_STRICT, _ISO_LOOSE):
+        if found := _first_iso_date(pattern, name):
+            return found, name
+    if close:
+        for match in _DAY_MONTH.finditer(name):
+            if found := _day_month_date(match, close):
+                return found, name
+    return close, name
 
 
 def render_thread_title(room: LobbyOpenRoom, *, date_prefix: bool) -> str:
     """The thread name for a tracked room - set once at creation, then owned by the creator.
 
-    With the guild's date prefix on, the room's **UTC close date** is prepended unless the room name
-    already starts with an ISO date (so a room the organizer already dated isn't double-dated). A
-    room with no close date gets no prefix - there'd be nothing to state.
+    With the guild's date prefix on (the default), the name is prefixed ``[YYYY-MM-DD]``. Which date
+    that is comes from ``_title_date``: whatever the organiser already wrote into the room name if
+    they wrote one, else the room's UTC close date. Only a well-formed date at the *start* of the
+    name is taken out of it - one written mid-name is theirs and stays put. None of this touches the
+    room name as it appears inside the post body.
     """
     name = (room.name or "Archipelago lobby room").strip()
-    if date_prefix and room.close_date and not _LEADING_ISO_DATE.match(name):
-        name = f"{utc_date(room.close_date)} {name}"
+    if date_prefix:
+        found, name = _title_date(name, utc_date(room.close_date))
+        if found:
+            name = f"[{found.isoformat()}] {name}".strip()
     return name[:DISCORD_THREAD_NAME_LIMIT]
 
 

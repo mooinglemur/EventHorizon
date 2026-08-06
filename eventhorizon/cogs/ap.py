@@ -816,16 +816,16 @@ class APCog(commands.Cog):
 
     @watch.command(
         name="date_prefix",
-        description="Prefix auto-thread names with the room's UTC close date (admins only).",
+        description="Prefix auto-thread names with a [YYYY-MM-DD] date - on by default (admins).",
     )
-    @app_commands.describe(enabled="On: prepend YYYY-MM-DD unless the room name already has one")
+    @app_commands.describe(enabled="On (the default): prefix thread names with [YYYY-MM-DD]")
     async def watch_date_prefix(self, interaction: discord.Interaction, enabled: bool) -> None:
         if not await self._require_guild_admin(interaction):
             return
         await self.bot.set_date_prefix(interaction.guild_id, enabled)
         await interaction.response.send_message(
-            "New auto-thread names will start with the room's **UTC close date** "
-            "(`YYYY-MM-DD`), unless the room name already begins with one."
+            "New auto-thread names will start with **`[YYYY-MM-DD]`** - the date already written "
+            "into the room's name if there is one, otherwise the room's UTC close date."
             if enabled
             else "Auto-thread names will use the lobby room's name as-is.",
             ephemeral=True,
@@ -856,7 +856,7 @@ class APCog(commands.Cog):
             if stranded
             else ""
         )
-        prefix_on = interaction.guild_id in self.bot.date_prefix_guilds
+        prefix_on = self.bot.date_prefix_enabled(interaction.guild_id)
         announce_id = self.bot.announce_channels.get(interaction.guild_id)
         announce = (
             f"<#{announce_id}>" if announce_id else "(none - roles are pinged in the thread)"

@@ -22,7 +22,8 @@ log = logging.getLogger(__name__)
 #   forum_tag_keywords:<channel_id> -> JSON {forum_tag_id: [keyword, ...]}: which Discord forum tags
 #                                      to apply to an auto-thread, keyed on words found in the lobby
 #                                      room's name/description (via /ap tags set)
-#   thread_date_prefix:<guild_id>   -> "1"/"0": prepend the room's UTC close date to the thread name
+#   thread_date_prefix:<guild_id>   -> "1"/"0": prefix auto-thread names with a [YYYY-MM-DD] date.
+#                                      On by default, so it is the "0" rows that are carried.
 #   announce_channel:<guild_id>     -> channel id: where new-room announcements (and their role
 #                                      pings) go instead of the thread itself; unset -> ping in-thread
 _PRIVILEGED_ROLES_PREFIX = "privileged_role_ids:"
@@ -552,15 +553,20 @@ class BindingStore:
     async def set_date_prefix(self, guild_id: int, enabled: bool) -> None:
         await self.set_setting(f"{_DATE_PREFIX_PREFIX}{guild_id}", "1" if enabled else "0")
 
-    async def get_all_date_prefix_guilds(self) -> set[int]:
-        """Guild ids with the date prefix switched on (off is stored, but needn't be carried)."""
+    async def get_date_prefix_off_guilds(self) -> set[int]:
+        """Guild ids that switched the date prefix **off**.
+
+        The prefix is on by default, and a guild that never ran the command has no row at all - so
+        the opt-outs are what there is to carry. "1" rows are stored (a guild can turn it back on)
+        but they say nothing the default doesn't.
+        """
         rows = await self._db.fetch(
             "SELECT key, value FROM settings WHERE key LIKE $1", _DATE_PREFIX_PREFIX + "%"
         )
         return {
             int(row["key"][len(_DATE_PREFIX_PREFIX):])
             for row in rows
-            if row["value"] == "1"
+            if row["value"] == "0"
         }
 
 
