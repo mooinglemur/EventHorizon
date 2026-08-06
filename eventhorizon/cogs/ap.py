@@ -897,7 +897,7 @@ class APCog(commands.Cog):
     @app_commands.describe(
         channel="Forum channel the tag belongs to",
         tag="Name of the forum tag (as shown in the channel's tag list)",
-        keywords="Words to look for, comma- or space-separated (e.g. `sync` or `sync, weekly sync`)",
+        keywords="Words to look for, comma- or space-separated. Lead with # to require the hashtag.",
     )
     @app_commands.autocomplete(tag=_forum_tag_choices)
     async def tags_set(
@@ -926,9 +926,17 @@ class APCog(commands.Cog):
             return
         await self.bot.set_forum_tag_keywords(channel.id, forum_tag.id, words)
         shown = ", ".join(f"`{w}`" for w in words)
+        # Spell out which way each keyword reads, since the '#' is easy to add or drop by accident.
+        hashed = [w for w in words if w.startswith("#")]
+        bare = [w for w in words if not w.startswith("#")]
+        how = []
+        if bare:
+            how.append("bare or hashtagged")
+        if hashed:
+            how.append("hashtag required for " + ", ".join(f"`{w}`" for w in hashed))
         await interaction.response.send_message(
             f"`{forum_tag.name}` in {channel.mention} will be applied to rooms mentioning "
-            f"{shown} (bare or hashtagged, in the room's name or description).",
+            f"{shown} ({'; '.join(how)}) in the room's name or description.",
             ephemeral=True,
         )
 

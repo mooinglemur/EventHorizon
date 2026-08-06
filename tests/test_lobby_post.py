@@ -275,14 +275,40 @@ def test_parse_keywords_whitespace_and_commas():
     assert parse_keywords("weekly sync, sync") == ("weekly sync", "sync")
 
 
-def test_parse_keywords_normalizes_and_dedupes():
-    assert parse_keywords("#Sync sync  SYNC") == ("sync",)
+def test_parse_keywords_keeps_the_admins_spelling():
+    # Not normalized: the '#' is meaningful and the case is theirs to pick.
+    assert parse_keywords("#ioniumsync Medium") == ("#ioniumsync", "Medium")
 
 
-def test_keyword_matches_bare_and_hashtagged():
+def test_parse_keywords_dedupes_case_insensitively_but_keeps_the_hash_apart():
+    # Whichever spelling came first is the one kept, and later ones fold into it either way.
+    assert parse_keywords("sync  SYNC") == ("sync",)
+    assert parse_keywords("SYNC  sync  Sync") == ("SYNC",)
+    # `#sync` and `sync` are different rules, so both survive.
+    assert parse_keywords("#Sync sync") == ("#Sync", "sync")
+
+
+def test_parse_keywords_drops_a_lone_hash():
+    # It would otherwise fire on any stray '#' in a description.
+    assert parse_keywords("# ## #sync") == ("#sync",)
+
+
+def test_a_bare_keyword_matches_with_or_without_the_hash():
     assert keyword_matches("A weekly sync run", ["sync"])
     assert keyword_matches("tagged #sync here", ["sync"])
     assert keyword_matches("SYNC in caps", ["sync"])
+
+
+def test_a_hashtagged_keyword_requires_the_hash():
+    # The admin asked for '#ioniumsync', so the bare word is not a match.
+    assert keyword_matches("an #ioniumsync room", ["#ioniumsync"])
+    assert not keyword_matches("an ioniumsync room", ["#ioniumsync"])
+    assert keyword_matches("an #IONIUMSYNC room", ["#ioniumsync"])  # still case-insensitive
+
+
+def test_a_hashtagged_keyword_does_not_match_mid_hashtag():
+    assert not keyword_matches("tagged ##sync", ["#sync"])
+    assert not keyword_matches("tagged #weeklysync", ["#sync"])
 
 
 def test_keyword_does_not_match_inside_another_word():

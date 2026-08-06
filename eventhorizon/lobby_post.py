@@ -48,34 +48,45 @@ def select_watch_rule(
     return rules[candidates[0]], candidates
 
 
-def normalize_keyword(word: str) -> str:
-    """Canonical keyword form: trimmed, no leading '#', lowercased (matching is case-insensitive)."""
-    return word.strip().lstrip("#").strip().lower()
-
-
 def parse_keywords(raw: str) -> tuple[str, ...]:
     """Split an admin's keyword input into keywords, preserving order and dropping duplicates.
 
     Comma-separated when a comma is present (so a keyword may contain spaces: ``weekly sync, sync``);
     whitespace-separated otherwise (``sync async``), which is the common case.
+
+    Kept **as typed** apart from trimming: a leading ``#`` is meaningful (see ``_keyword_pattern``)
+    and case is the admin's to choose, since matching ignores it either way. Duplicates are dropped
+    case-insensitively - two spellings of one keyword would match identically - but ``#sync`` and
+    ``sync`` are different keywords and both survive. A keyword of nothing but ``#`` is dropped: it
+    would fire on any stray hash.
     """
     parts = raw.split(",") if "," in raw else raw.split()
     out: list[str] = []
+    seen: set[str] = set()
     for part in parts:
-        word = normalize_keyword(part)
-        if word and word not in out:
-            out.append(word)
+        word = part.strip()
+        if not word.lstrip("#").strip() or word.lower() in seen:
+            continue
+        seen.add(word.lower())
+        out.append(word)
     return tuple(out)
 
 
 def _keyword_pattern(keyword: str) -> re.Pattern[str]:
-    # Word-boundary match that also accepts a hashtag form: `sync` matches "sync" and "#sync" but
-    # never the "sync" inside "async". The lookbehind blocks a match mid-word and mid-hashtag.
-    return re.compile(rf"(?<![\w#])#?{re.escape(keyword)}(?!\w)", re.IGNORECASE)
+    """Word-boundary matcher for one keyword; the admin's leading ``#`` decides how strict it is.
+
+    - ``#ioniumsync`` matches only the hashtag: the ``#`` was asked for, so it is required.
+    - ``medium`` matches both ``medium`` and ``#medium`` - the hash is optional when not requested.
+
+    Either way the match is case-insensitive and can't land mid-word or mid-hashtag, so ``sync``
+    never matches the "sync" inside "async" or "#async".
+    """
+    hash_prefix = "" if keyword.startswith("#") else "#?"
+    return re.compile(rf"(?<![\w#]){hash_prefix}{re.escape(keyword)}(?!\w)", re.IGNORECASE)
 
 
 def keyword_matches(text: str | None, keywords: Iterable[str]) -> bool:
-    """True if any keyword occurs in ``text`` on a word boundary (bare or hashtagged)."""
+    """True if any keyword occurs in ``text`` on a word boundary (see ``_keyword_pattern``)."""
     if not text:
         return False
     return any(_keyword_pattern(kw).search(text) for kw in keywords if kw)

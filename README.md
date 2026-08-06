@@ -124,9 +124,16 @@ Forum tag mapping (admins only, under the `/ap tags` subgroup): map a forum chan
 to words the bot looks for in the lobby room. `/ap tags set #forum <tag> <keywords>` (the tag name
 autocompletes from the channel), `/ap tags clear #forum <tag>`, `/ap tags list #forum`. Keywords are
 comma-separated, or space-separated when there's no comma (`sync async`, or `weekly sync, sync` for a
-multi-word one). A keyword matches case-insensitively on a **word boundary**, bare or hashtagged, in
-the room's **name or description** - so `sync` matches "Sync", "#sync" and "weekly sync" but never the
-"sync" inside "async". Tags are applied when the thread is created (Discord allows at most 5) and kept in step
+multi-word one). A keyword matches case-insensitively on a **word boundary** in the room's **name or
+description**, and **the `#` you type decides how strict it is**:
+
+- `medium` matches both `medium` and `#medium` - the hash is optional when you didn't ask for it;
+- `#ioniumsync` matches **only** `#ioniumsync`, never the bare word.
+
+Either way the boundary holds, so `sync` never fires on the "sync" inside "async" or `#async`.
+Keywords are stored exactly as typed - the `#` is meaningful and the case is yours - though two
+spellings of one keyword are deduplicated (`#sync` and `sync` are *not* the same keyword, and both
+are kept). Tags are applied when the thread is created (Discord allows at most 5) and kept in step
 when the room is edited - **without fighting anyone**. The bot records the tags it applied itself
 and only ever touches those: a tag the room newly earns is added, a tag the bot added that is no
 longer earned is removed, a tag a human added is left alone, and a tag a human *removed* is never
