@@ -101,6 +101,26 @@ def _channel_allowlist_warning(bot, guild_id: int | None, channel) -> str:
     )
 
 
+def _forum_channel_from(interaction: discord.Interaction, value) -> discord.ForumChannel | None:
+    """The real ForumChannel behind a namespace value, or None.
+
+    In an **autocomplete** interaction a channel option arrives as ``AppCommandChannel`` - a partial
+    built from the interaction payload, carrying id/name/type and *not* ``available_tags``. Reading
+    the tags off it silently yields nothing, so the partial has to be resolved against the cache
+    first. (A command callback is handed the full channel, which is why only autocomplete was
+    affected.) ``resolve()`` is cache-only and can miss, so fall back to the client's own lookup.
+    """
+    if isinstance(value, discord.ForumChannel):
+        return value
+    channel_id = getattr(value, "id", None)
+    if channel_id is None:
+        return None
+    resolved = value.resolve() if hasattr(value, "resolve") else None
+    if resolved is None:
+        resolved = _bot(interaction).get_channel(channel_id)
+    return resolved if isinstance(resolved, discord.ForumChannel) else None
+
+
 def stranded_watch_rules(bot, guild_id: int | None) -> list:
     """Watch rules whose destination channel is outside a non-empty ``/ap`` allowlist.
 
@@ -944,12 +964,13 @@ class APCog(commands.Cog):
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
         """Autocomplete a tag name from the channel already picked in this same command."""
-        channel = getattr(interaction.namespace, "channel", None)
-        available = getattr(channel, "available_tags", None) or []
+        channel = _forum_channel_from(interaction, getattr(interaction.namespace, "channel", None))
+        if channel is None:
+            return []
         current = current.lower()
         return [
             app_commands.Choice(name=tag.name, value=tag.name)
-            for tag in available
+            for tag in channel.available_tags
             if current in tag.name.lower()
         ][:25]
 
