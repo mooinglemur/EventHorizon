@@ -125,7 +125,7 @@ class PasswordModal(discord.ui.Modal, title="Set room passwords"):
     leak across concurrent modals.
     """
 
-    def __init__(self, cog: "APCog", thread_id: int) -> None:
+    def __init__(self, cog: APCog, thread_id: int) -> None:
         super().__init__()
         self._cog = cog
         self._thread_id = thread_id
@@ -163,7 +163,7 @@ class SlotModal(discord.ui.Modal, title="Set spectator slot name"):
     shared class attribute) so a per-user ``default`` can't leak across concurrent modals.
     """
 
-    def __init__(self, cog: "APCog", thread_id: int, default: str | None = None) -> None:
+    def __init__(self, cog: APCog, thread_id: int, default: str | None = None) -> None:
         super().__init__()
         self._cog = cog
         self._thread_id = thread_id
@@ -886,7 +886,7 @@ class APCog(commands.Cog):
         ][:25]
 
     @staticmethod
-    def _find_forum_tag(channel: discord.ForumChannel, name: str) -> "discord.ForumTag | None":
+    def _find_forum_tag(channel: discord.ForumChannel, name: str) -> discord.ForumTag | None:
         wanted = name.strip().lower()
         return next((t for t in channel.available_tags if t.name.lower() == wanted), None)
 

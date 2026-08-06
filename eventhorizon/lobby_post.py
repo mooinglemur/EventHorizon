@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 
 from discord.utils import escape_mentions
 
@@ -120,7 +120,7 @@ def reconcile_tags(
 
 
 def utc_date(epoch: int | None) -> date | None:
-    return datetime.fromtimestamp(epoch, tz=timezone.utc).date() if epoch else None
+    return datetime.fromtimestamp(epoch, tz=UTC).date() if epoch else None
 
 
 def _valid_date(year: int, month: int, day: int) -> date | None:

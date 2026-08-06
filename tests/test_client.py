@@ -7,7 +7,6 @@ import json
 import websockets
 
 from eventhorizon.archipelago.client import RoomClient
-
 from tests._helpers import fake_ap_server, free_port
 
 

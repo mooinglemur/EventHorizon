@@ -75,7 +75,7 @@ class Config:
     log_level: str  # root logger level; DEBUG also turns on discord.py's own chatter
 
     @classmethod
-    def load(cls, *, dotenv: bool = True) -> "Config":
+    def load(cls, *, dotenv: bool = True) -> Config:
         if dotenv:
             load_dotenv()
 

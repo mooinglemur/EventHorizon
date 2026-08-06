@@ -5,11 +5,10 @@ import asyncio
 import pytest
 from cryptography.fernet import Fernet
 
-from eventhorizon.crypto import SecretBox
-from eventhorizon.db import Binding, Source, Status
 from eventhorizon.archipelago.resolver import Resolver
 from eventhorizon.archipelago.supervisor import NotLiveError, Supervisor
-
+from eventhorizon.crypto import SecretBox
+from eventhorizon.db import Binding, Source, Status
 from tests._helpers import fake_ap_server, free_port
 
 
@@ -83,7 +82,7 @@ async def test_close_blocks_open_restores(store):
 
 
 async def test_rehydrate_is_fully_lazy(store):
-    sup, resolver, box = await _supervisor(store)
+    sup, resolver, _box = await _supervisor(store)
     await store.upsert(Binding(thread_id=1, guild_id=9, source=Source.MANUAL, host="h", port=1,
                                slot_name="A", status=Status.LIVE))
     try:

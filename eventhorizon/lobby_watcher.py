@@ -288,7 +288,7 @@ class LobbyWatcher:
                 self._matched.get(event.guild_id, set()).discard(event.room_id)
         return events
 
-    async def _dispatch(self, event: WatchEvent) -> "bool | None":
+    async def _dispatch(self, event: WatchEvent) -> bool | None:
         if self._on_event is None:
             return None
         try:

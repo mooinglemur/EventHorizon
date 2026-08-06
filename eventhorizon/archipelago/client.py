@@ -208,7 +208,7 @@ class RoomClient:
                 break
             try:
                 raw = await asyncio.wait_for(self._ws.recv(), timeout=remaining)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 break
             for packet in _decode(raw):
                 await self._dispatch(packet)

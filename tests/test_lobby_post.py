@@ -355,7 +355,7 @@ FORGED_LINK = "x](https://evil.example) [y"
 def test_a_room_name_cannot_ping_from_the_post():
     body = render_lobby_post(_room(name=EVIL), closed=False)
     assert "@everyone" not in body            # zero-width space breaks the mention
-    assert "@​everyone" in body
+    assert "@\u200beveryone" in body
 
 
 def test_a_room_name_cannot_ping_from_the_announcement():

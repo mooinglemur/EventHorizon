@@ -23,19 +23,19 @@ ROOM = "uuid-a"
 
 
 def _config(**kw):
-    base = dict(
-        discord_token="x",
-        super_admin_ids=frozenset(),
-        forum_channel_ids=frozenset(),
-        lobby_api_base="https://ap-lobby.example",
-        lobby_api_key=None,
-        lobby_poll_seconds=0,
-        fernet_key=Fernet.generate_key().decode(),
-        data_dir=".",
-        database_url="postgresql://u:p@localhost/db",
-        bot_slot_name="EventHorizon",
-        log_level="INFO",
-    )
+    base = {
+        "discord_token": "x",
+        "super_admin_ids": frozenset(),
+        "forum_channel_ids": frozenset(),
+        "lobby_api_base": "https://ap-lobby.example",
+        "lobby_api_key": None,
+        "lobby_poll_seconds": 0,
+        "fernet_key": Fernet.generate_key().decode(),
+        "data_dir": ".",
+        "database_url": "postgresql://u:p@localhost/db",
+        "bot_slot_name": "EventHorizon",
+        "log_level": "INFO",
+    }
     base.update(kw)
     return Config(**base)
 

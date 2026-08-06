@@ -17,10 +17,10 @@ import os
 import websockets
 from cryptography.fernet import Fernet
 
-from eventhorizon.crypto import SecretBox
-from eventhorizon.db import Binding, BindingStore, Source, Status
 from eventhorizon.archipelago.resolver import Resolver
 from eventhorizon.archipelago.supervisor import Supervisor
+from eventhorizon.crypto import SecretBox
+from eventhorizon.db import Binding, BindingStore, Source, Status
 
 logging.getLogger("websockets").setLevel(logging.CRITICAL)
 

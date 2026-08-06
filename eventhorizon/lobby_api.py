@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import httpx
 
@@ -41,7 +41,7 @@ def _coerce_epoch(value: object) -> int | None:
     if isinstance(value, str):
         try:
             return int(
-                datetime.fromisoformat(value).replace(tzinfo=timezone.utc).timestamp()
+                datetime.fromisoformat(value).replace(tzinfo=UTC).timestamp()
             )
         except ValueError:
             return None

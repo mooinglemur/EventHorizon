@@ -18,8 +18,8 @@ from .db import Binding, BindingStore, Source, Status, WatchRule
 from .lobby_api import LobbyClient, LobbyOpenRoom
 from .lobby_post import (
     match_forum_tags,
-    render_announcement,
     reconcile_tags,
+    render_announcement,
     render_lobby_post,
     render_room_announcement,
     render_thread_title,
@@ -431,7 +431,7 @@ class EventHorizonBot(commands.Bot):
         await self._sync_room_up_post(binding, room)
         return True
 
-    def _announce_channel_for(self, guild_id: int) -> "discord.TextChannel | None":
+    def _announce_channel_for(self, guild_id: int) -> discord.TextChannel | None:
         """The guild's announcement channel, or None if unset or currently unusable.
 
         Resolved *before* the thread is created so an unusable channel degrades to the in-thread
@@ -509,7 +509,7 @@ class EventHorizonBot(commands.Bot):
 
     async def _create_lobby_thread(
         self,
-        channel: "discord.ForumChannel | discord.TextChannel",
+        channel: discord.ForumChannel | discord.TextChannel,
         room: LobbyOpenRoom,
         role: discord.Role | None,
         organizer: discord.Member,

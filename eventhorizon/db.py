@@ -109,7 +109,7 @@ class Binding:
     announcement_message_id: int | None = None
 
     @classmethod
-    def from_row(cls, row: asyncpg.Record) -> "Binding":
+    def from_row(cls, row: asyncpg.Record) -> Binding:
         return cls(
             thread_id=row["thread_id"],
             guild_id=row["guild_id"],
