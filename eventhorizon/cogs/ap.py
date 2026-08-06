@@ -15,6 +15,7 @@ from discord.ext import commands
 
 from .. import audit
 from ..archipelago import feed
+from ..archipelago.client import AdminAuthError
 from ..archipelago.resolver import extract_room_key
 from ..archipelago.supervisor import NotLiveError
 from ..db import Binding, Source, Status, WatchRule
@@ -336,9 +337,18 @@ class APCog(commands.Cog):
                 "No changes - both fields were blank.", ephemeral=True
             )
             return
-        self.bot.supervisor.start(thread_id)  # (re)connect now that credentials changed
+        note = ""
+        if admin.strip() and self.bot.supervisor.admin_error(thread_id) is not None:
+            # Already in the room but without admin: log in on the open connection rather than
+            # dropping it. The feed keeps flowing and nobody sees a reconnect.
+            if await self.bot.supervisor.authenticate(thread_id, admin.strip()):
+                note = " `!admin` commands now work - no reconnect needed."
+            else:
+                note = " The room still refuses that admin password."
+        else:
+            self.bot.supervisor.start(thread_id)  # (re)connect now that credentials changed
         await interaction.response.send_message(
-            "Stored (encrypted): " + ", ".join(updated) + ".", ephemeral=True
+            "Stored (encrypted): " + ", ".join(updated) + "." + note, ephemeral=True
         )
 
     @ap.command(name="slot", description="Set the Archipelago spectator slot the bot connects as.")
@@ -380,10 +390,17 @@ class APCog(commands.Cog):
             params={"thread": thread_id, "slot": slot_name},
         )
         await self.bot.store.set_slot_name(thread_id, slot_name)
-        self.bot.supervisor.start(thread_id)  # (re)connect now that we have a slot
+        live = self.bot.supervisor.is_live(thread_id)
+        # Answer before the restart: the interaction has a 3s window and rejoining takes a moment.
         await interaction.response.send_message(
-            f"Spectator slot set to `{slot_name}`.", ephemeral=True
+            f"Spectator slot set to `{slot_name}`."
+            + (" Rejoining the room as that slot." if live else ""),
+            ephemeral=True,
         )
+        # restart, not start: the slot is sent in the Connect handshake, so unlike the admin
+        # password it cannot be changed on an open session - and start() no-ops while live, which
+        # would leave the bot spectating as the slot it joined with.
+        await self.bot.supervisor.restart(thread_id)
 
     @ap.command(name="feed", description="Set/adjust what room activity is relayed into this thread.")
     @app_commands.describe(
@@ -462,6 +479,7 @@ class APCog(commands.Cog):
             await interaction.response.send_message("This thread is not bound.", ephemeral=True)
             return
         live = self.bot.supervisor.is_live(thread.id)
+        admin_problem = self.bot.supervisor.admin_error(thread.id)
         target = binding.lobby_room_id or binding.room_url or (
             f"{binding.host}:{binding.port}" if binding.host else "?"
         )
@@ -474,7 +492,10 @@ class APCog(commands.Cog):
             f"**Last host:port:** {binding.host or '-'}:{binding.port or '-'}\n"
             f"**Admin password:** {admin_pw}   **Connect password:** {connect_pw}\n"
             f"**Feed relay:** {binding.feed_mode}\n"
-            f"**State:** {'CLOSED' if binding.closed else ('LIVE' if live else binding.status.value)}",
+            f"**State:** {'CLOSED' if binding.closed else ('LIVE' if live else binding.status.value)}"
+            # Being in the room and being able to administer it are separate; LIVE alone would
+            # imply the admin commands work.
+            + (f"\n⚠️ **`!admin` unavailable:** {admin_problem}" if admin_problem else ""),
             ephemeral=True,
         )
 
@@ -539,7 +560,11 @@ class APCog(commands.Cog):
         await interaction.response.defer(thinking=True, ephemeral=True)
         if await self.bot.supervisor.connect_now(thread.id):
             # The thread has already seen the public "connected" message by now.
-            await interaction.followup.send("Connected.", ephemeral=True)
+            problem = self.bot.supervisor.admin_error(thread.id)
+            await interaction.followup.send(
+                f"Connected, but `!admin` is unavailable: {problem}" if problem else "Connected.",
+                ephemeral=True,
+            )
         elif not binding.slot_name:
             await interaction.followup.send(
                 "No spectator slot is set yet - someone needs to run `/ap slot` first.",
@@ -1095,6 +1120,13 @@ class APCog(commands.Cog):
             await interaction.followup.send(
                 "Couldn't reach the room - it may be idle, down, or not created yet. "
                 "Try again in a moment, or check `/ap status`.",
+                ephemeral=True,
+            )
+            return
+        except AdminAuthError as exc:
+            # In the room, but not as an admin - a different problem, with a different fix.
+            await interaction.followup.send(
+                f"I'm connected to the room but can't run `!admin` commands: {exc}",
                 ephemeral=True,
             )
             return

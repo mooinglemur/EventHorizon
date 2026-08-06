@@ -5,6 +5,7 @@ import asyncio
 import pytest
 from cryptography.fernet import Fernet
 
+from eventhorizon.archipelago.client import AdminAuthError
 from eventhorizon.archipelago.resolver import Resolver
 from eventhorizon.archipelago.supervisor import NotLiveError, Supervisor
 from eventhorizon.crypto import SecretBox
@@ -216,6 +217,138 @@ async def test_restart_replaces_a_live_connection(store):
             assert await _wait(lambda: "connect" in captured_b), "must be on the new server"
         # start() alone would have left it on the old one.
         assert (await store.get(1)).port == port_b
+    finally:
+        await sup.shutdown()
+        await resolver.close()
+
+
+# -- admin auth is optional --------------------------------------------
+
+
+async def test_a_room_without_an_admin_password_still_goes_live(store):
+    # Regression: this used to abort the whole bring-up, so the feed relay never started either.
+    port = free_port()
+    said = []
+    sup, resolver, _box = await _supervisor(store, said)
+    await store.upsert(Binding(thread_id=1, guild_id=9, source=Source.MANUAL, slot_name="Bot",
+                               host="localhost", port=port))  # no server_password_enc
+    try:
+        async with fake_ap_server(port):
+            sup.start(1)
+            assert await _wait(lambda: sup.is_live(1)), "must join the room anyway"
+            assert (await store.get(1)).status is Status.LIVE
+            # ...and the thread is told, rather than finding out at the first admin command.
+            assert await _wait(lambda: len(said) == 1)
+            assert "no admin password" in said[0]
+            assert sup.admin_error(1) is not None
+    finally:
+        await sup.shutdown()
+        await resolver.close()
+
+
+async def test_admin_without_a_password_is_a_distinct_failure(store):
+    # NotLiveError means "couldn't reach the room" and would send someone chasing the wrong thing.
+    port = free_port()
+    sup, resolver, _box = await _supervisor(store)
+    await store.upsert(Binding(thread_id=1, guild_id=9, source=Source.MANUAL, slot_name="Bot",
+                               host="localhost", port=port))
+    try:
+        async with fake_ap_server(port):
+            sup.start(1)
+            assert await _wait(lambda: sup.is_live(1))
+            with pytest.raises(AdminAuthError):
+                await sup.run_admin(1, "/players")
+    finally:
+        await sup.shutdown()
+        await resolver.close()
+
+
+async def test_a_working_admin_login_reports_no_problem(store):
+    port = free_port()
+    said = []
+    sup, resolver, box = await _supervisor(store, said)
+    await _bound(store, port, box)
+    try:
+        async with fake_ap_server(port):
+            sup.start(1)
+            assert await _wait(lambda: sup.is_live(1))
+            assert await _wait(lambda: len(said) == 1)
+            assert "unavailable" not in said[0]
+            assert sup.admin_error(1) is None
+    finally:
+        await sup.shutdown()
+        await resolver.close()
+
+
+async def test_a_late_admin_password_upgrades_without_dropping_the_room(store):
+    port = free_port()
+    said = []
+    sup, resolver, _box = await _supervisor(store, said)
+    await store.upsert(Binding(thread_id=1, guild_id=9, source=Source.MANUAL, slot_name="Bot",
+                               host="localhost", port=port))  # joined without admin
+    try:
+        async with fake_ap_server(port):
+            sup.start(1)
+            assert await _wait(lambda: sup.is_live(1))
+            assert await _wait(lambda: len(said) == 1)
+            client = sup._conns[1].client
+
+            assert await sup.authenticate(1, "adminpw") is True
+            assert sup.admin_error(1) is None
+            assert sup._conns[1].client is client, "must be the same session, not a reconnect"
+            assert sup.is_live(1), "the feed never stopped"
+            # ...and the admin path works now, without anyone reconnecting.
+            assert "Zelda" in await sup.run_admin(1, "/players")
+            assert said[-1].startswith("🔑")
+    finally:
+        await sup.shutdown()
+        await resolver.close()
+
+
+async def test_authenticating_an_already_authenticated_thread_is_a_no_op(store):
+    port = free_port()
+    said = []
+    sup, resolver, box = await _supervisor(store, said)
+    await _bound(store, port, box)
+    try:
+        async with fake_ap_server(port):
+            sup.start(1)
+            # The connect message, not is_live: the client is attached just before it is sent.
+            assert await _wait(lambda: len(said) == 1)
+            assert await sup.authenticate(1, "adminpw") is True
+            assert len(said) == 1, "nothing new to announce"
+    finally:
+        await sup.shutdown()
+        await resolver.close()
+
+
+async def test_authenticating_a_dormant_thread_brings_it_up_instead(store):
+    # The caller shouldn't have to know which state the thread was in.
+    port = free_port()
+    sup, resolver, _box = await _supervisor(store)
+    await store.upsert(Binding(thread_id=1, guild_id=9, source=Source.MANUAL, slot_name="Bot",
+                               host="localhost", port=port))
+    try:
+        assert await sup.authenticate(1, "adminpw") is False   # wasn't connected
+        conn = sup._conns.get(1)
+        assert conn is not None and conn.bringup_task is not None
+    finally:
+        await sup.shutdown()
+        await resolver.close()
+
+
+async def test_a_wrong_late_password_leaves_the_room_joined(store):
+    port = free_port()
+    sup, resolver, _box = await _supervisor(store)
+    await store.upsert(Binding(thread_id=1, guild_id=9, source=Source.MANUAL, slot_name="Bot",
+                               host="localhost", port=port))
+    try:
+        async with fake_ap_server(port, login_reply="Password incorrect."):
+            sup.start(1)
+            assert await _wait(lambda: sup.is_live(1))
+            assert await sup.authenticate(1, "nope") is False
+            assert sup.is_live(1), "a bad password must not cost us the room"
+            assert "rejected" in sup.admin_error(1)
     finally:
         await sup.shutdown()
         await resolver.close()

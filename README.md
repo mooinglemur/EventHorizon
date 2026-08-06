@@ -52,14 +52,27 @@ Two more per-thread settings complete a binding:
 - **`/ap slot`** - the Archipelago **slot (player) name** the bot connects as. This is required:
   Archipelago has no anonymous spectator, so the bot must join on a real slot that exists in the
   room (multiple clients may share a slot, so it rides alongside the real player). The prompt is a
-  modal pre-filled with a suggested slot for lobby-bound rooms, which you confirm or edit.
+  modal pre-filled with a suggested slot for lobby-bound rooms, which you confirm or edit. Changing
+  it on a thread that is already connected **rejoins the room** - the slot rides in the `Connect`
+  handshake, so unlike the admin password it can't be swapped on an open session.
 - **`/ap password`** - the room's passwords, entered in a **private modal** (a popup only the
   submitter sees) so secrets never appear in the channel. Archipelago has two independent settings
   (host.yaml `server_options`): the **admin password** (`server_password`, for `!admin login`) and
   the **connect password** (`password`, only if the room requires one to join). The modal takes
   both; a blank field leaves that one unchanged. Stored encrypted (Fernet).
 
-A thread stays `pending` until it has both a slot name and (if the room needs one) a password.
+**The admin password is optional.** Joining the room is what makes the feed relay work, and a room
+is worth following even when nobody has the admin password - so the bot connects anyway, says so in
+the thread, and refuses only the `!admin` commands, with the reason. `/ap status` shows the same
+thing. A **connect** password, by contrast, is required whenever the room asks for one: without it
+there's no joining at all.
+
+Setting the admin password later **upgrades the live session in place** - `!admin login` is only a
+chat line, so the bot logs in on the connection it already has. The feed never stops, nobody sees a
+reconnect, and the thread just gets a 🔑 note that admin commands now work. A password the room
+rejects costs nothing either: it stays in the room, still relaying.
+
+A thread stays `pending` until it has a slot name and (if the room requires one) a connect password.
 
 ## Discord application setup (intents & permissions)
 

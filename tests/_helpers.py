@@ -21,10 +21,13 @@ def free_port() -> int:
 
 
 @contextlib.asynccontextmanager
-async def fake_ap_server(port: int, *, players_reply: str = "Players (1): Zelda"):
+async def fake_ap_server(
+    port: int, *, players_reply: str = "Players (1): Zelda", login_reply: str = "ok"
+):
     """Minimal MultiServer: greets, accepts any Connect, answers admin login/players.
 
-    Yields a dict capturing what it received (``connect`` packet, ``login`` text).
+    Yields a dict capturing what it received (``connect`` packet, ``login`` text). Pass
+    ``login_reply="Password incorrect"`` for a room that refuses the admin password.
     """
     captured: dict = {}
 
@@ -40,7 +43,9 @@ async def fake_ap_server(port: int, *, players_reply: str = "Players (1): Zelda"
                 text = pkt["text"]
                 if text.startswith("!admin login"):
                     captured["login"] = text
-                    await ws.send(json.dumps([{"cmd": "PrintJSON", "data": [{"text": "ok"}]}]))
+                    await ws.send(
+                        json.dumps([{"cmd": "PrintJSON", "data": [{"text": login_reply}]}])
+                    )
                 elif text == "!admin /players":
                     await ws.send(json.dumps(
                         [{"cmd": "PrintJSON", "data": [{"text": players_reply}]}]))

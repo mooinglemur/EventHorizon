@@ -156,3 +156,103 @@ async def test_rebinding_restarts_rather_than_starting(cog):
     await cog._save_and_start(interaction, binding, note="Bound.")
     cog.bot.supervisor.restart.assert_awaited_once_with(THREAD)
     cog.bot.supervisor.start.assert_not_called()
+
+
+# -- admin auth is optional, and said so ------------------------------
+
+
+async def test_connect_reports_a_room_it_joined_but_cannot_administer(cog):
+    cog.bot.supervisor.admin_error.return_value = "no admin password is set for this room"
+    interaction = await _connect(cog)
+    reply = interaction.followup.send.await_args.args[0]
+    assert "Connected" in reply and "no admin password" in reply
+
+
+async def test_connect_says_nothing_extra_when_admin_works(cog):
+    cog.bot.supervisor.admin_error.return_value = None
+    interaction = await _connect(cog)
+    assert interaction.followup.send.await_args.args[0] == "Connected."
+
+
+# -- a password set after we joined -----------------------------------
+
+
+@pytest.fixture
+def pw_cog(cog):
+    cog.bot.secrets.encrypt = MagicMock(return_value="enc")
+    cog.bot.store.set_admin_password = AsyncMock()
+    cog.bot.store.set_connect_password = AsyncMock()
+    cog.bot.supervisor.authenticate = AsyncMock(return_value=True)
+    return cog
+
+
+async def _set_passwords(cog, admin="adminpw", connect=""):
+    interaction = _interaction()
+    await cog._store_passwords(interaction, THREAD, admin=admin, connect=connect)
+    return interaction.response.send_message.await_args.args[0]
+
+
+async def test_a_late_admin_password_authenticates_in_place(pw_cog):
+    pw_cog.bot.supervisor.admin_error.return_value = "no admin password is set for this room"
+    reply = await _set_passwords(pw_cog)
+    pw_cog.bot.supervisor.authenticate.assert_awaited_once_with(THREAD, "adminpw")
+    pw_cog.bot.supervisor.start.assert_not_called()   # no reconnect
+    assert "no reconnect needed" in reply
+
+
+async def test_a_late_password_the_room_rejects_says_so(pw_cog):
+    pw_cog.bot.supervisor.admin_error.return_value = "no admin password is set for this room"
+    pw_cog.bot.supervisor.authenticate = AsyncMock(return_value=False)
+    assert "still refuses" in await _set_passwords(pw_cog)
+
+
+async def test_a_password_set_while_disconnected_just_starts(pw_cog):
+    pw_cog.bot.supervisor.admin_error.return_value = None    # nothing connected
+    await _set_passwords(pw_cog)
+    pw_cog.bot.supervisor.authenticate.assert_not_awaited()
+    pw_cog.bot.supervisor.start.assert_called_once_with(THREAD)
+
+
+async def test_a_connect_password_alone_does_not_try_to_authenticate(pw_cog):
+    # The connect password is used when joining; it can't be applied to an open session.
+    pw_cog.bot.supervisor.admin_error.return_value = "no admin password is set for this room"
+    await _set_passwords(pw_cog, admin="", connect="joinpw")
+    pw_cog.bot.supervisor.authenticate.assert_not_awaited()
+    pw_cog.bot.supervisor.start.assert_called_once_with(THREAD)
+
+
+# -- a slot change rejoins --------------------------------------------
+
+
+async def _set_slot(cog, slot="Zelda"):
+    interaction = _interaction()
+    await cog._store_slot_name(interaction, THREAD, slot)
+    return interaction.response.send_message.await_args.args[0]
+
+
+async def test_a_slot_change_rejoins_the_room(cog):
+    """The slot rides in the Connect handshake, so it can only change by rejoining."""
+    cog.bot.store.set_slot_name = AsyncMock()
+    cog.bot.supervisor.restart = AsyncMock()
+    cog.bot.supervisor.is_live.return_value = True
+    reply = await _set_slot(cog)
+    cog.bot.supervisor.restart.assert_awaited_once_with(THREAD)
+    cog.bot.supervisor.start.assert_not_called()   # would no-op while live
+    assert "Rejoining" in reply
+
+
+async def test_setting_the_first_slot_still_brings_a_dormant_thread_up(cog):
+    cog.bot.store.set_slot_name = AsyncMock()
+    cog.bot.supervisor.restart = AsyncMock()
+    cog.bot.supervisor.is_live.return_value = False
+    reply = await _set_slot(cog)
+    cog.bot.supervisor.restart.assert_awaited_once_with(THREAD)
+    assert "Rejoining" not in reply   # nothing to rejoin; don't imply a disruption
+
+
+async def test_an_empty_slot_changes_nothing(cog):
+    cog.bot.store.set_slot_name = AsyncMock()
+    cog.bot.supervisor.restart = AsyncMock()
+    await _set_slot(cog, slot="")
+    cog.bot.store.set_slot_name.assert_not_awaited()
+    cog.bot.supervisor.restart.assert_not_awaited()

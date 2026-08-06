@@ -65,12 +65,22 @@ class RoomClient:
         # When set, incoming PrintJSON text is appended here instead of relayed (command capture).
         self._capture: list[str] | None = None
         self._send_lock = asyncio.Lock()
+        # Two independent things. ``connected`` means we joined the room and the feed is flowing -
+        # that alone is worth having. ``logged_in`` means ``!admin`` is also available, which needs
+        # a password the room may simply not have given us.
+        self.connected = False
         self.logged_in = False
+        self.admin_error: str | None = None  # why !admin is unavailable, for the user
 
     # -- connection setup -------------------------------------------------
 
     async def connect_and_login(self) -> None:
-        """Open the socket, complete the Connect handshake, and authenticate as admin.
+        """Open the socket, complete the Connect handshake, and *try* to authenticate as admin.
+
+        Admin auth is deliberately not required: joining the room is what makes the feed relay work,
+        and plenty of rooms are worth following without anyone holding the admin password. A room we
+        couldn't log into is still connected - only ``admin()`` is refused, with ``admin_error``
+        saying why. Failing to *join* is still fatal (RoomConnectError).
 
         Tries ``wss://`` first, then falls back to ``ws://`` (self-hosted rooms are often plain).
         """
@@ -90,7 +100,8 @@ class RoomClient:
             raise RoomConnectError(f"could not open websocket to {self.host}:{self.port}: {last_exc}")
 
         await self._handshake()
-        await self._admin_login()
+        self.connected = True
+        await self._try_admin_login(pump=True)  # nothing is reading the socket yet
 
     async def _handshake(self) -> None:
         # Server greets with RoomInfo; we reply with Connect and expect Connected.
@@ -105,16 +116,43 @@ class RoomClient:
             errors = packet.get("errors", [])
             raise RoomConnectError(f"connection refused: {', '.join(errors) or 'unknown'}")
 
-    async def _admin_login(self) -> None:
+    async def _try_admin_login(self, *, pump: bool) -> None:
+        """Best-effort ``!admin login`` during connect. Records why it didn't happen, never raises."""
         if not self._admin_password:
-            raise AdminAuthError("no admin password configured for this room")
-        # Capture the server's reply to the login attempt.
-        self._capture = []
-        await self._say(protocol.admin_login_text(self._admin_password))
-        text = await self._drain_capture(_ADMIN_RESULT_WINDOW)
+            self.admin_error = "no admin password is set for this room (`/ap password`)"
+            log.info("no admin password for %s:%s - connected without !admin", self.host, self.port)
+            return
+        await self._admin_login_exchange(pump=pump)
+
+    async def login_admin(self, password: str) -> bool:
+        """Log in as admin on a connection that is already open. Returns whether it worked.
+
+        For a password supplied *after* we joined: an admin sets one on a room the bot was following
+        without it. ``!admin login`` is just a chat line, so the room needn't be left and rejoined -
+        the feed keeps flowing throughout and nobody sees a reconnect.
+        """
+        if not self.connected:
+            raise RoomConnectError("not connected; cannot log in")
+        self._admin_password = password
+        await self._admin_login_exchange(pump=False)  # run_forever owns the socket by now
+        return self.logged_in
+
+    async def _admin_login_exchange(self, *, pump: bool) -> None:
+        """Send ``!admin login`` and read the verdict off the reply.
+
+        Holds the send lock like ``admin()`` does: once the feed loop is running this can race a
+        concurrent command for the capture buffer.
+        """
+        async with self._send_lock:
+            self._capture = []
+            await self._say(protocol.admin_login_text(self._admin_password))
+            text = await self._drain_capture(_ADMIN_RESULT_WINDOW, pump=pump)
         if "incorrect" in text.lower():
-            raise AdminAuthError("admin login rejected: password incorrect")
+            self.admin_error = "the stored admin password was rejected (`/ap password`)"
+            log.warning("admin login rejected for %s:%s", self.host, self.port)
+            return
         self.logged_in = True
+        self.admin_error = None  # cleared so an error is present exactly when !admin is unavailable
         log.info("admin login accepted for %s:%s", self.host, self.port)
 
     # -- main loop --------------------------------------------------------
@@ -148,7 +186,7 @@ class RoomClient:
     async def admin(self, command: str) -> str:
         """Issue ``!admin <command>`` and return the text the server prints in response."""
         if not self.logged_in:
-            raise AdminAuthError("not authenticated; cannot run admin command")
+            raise AdminAuthError(self.admin_error or "not authenticated; cannot run admin command")
         # Serialize command capture so concurrent commands don't cross their output streams.
         async with self._send_lock:
             self._capture = []
@@ -177,26 +215,24 @@ class RoomClient:
                     return packet
                 # PrintJSON etc. that arrive mid-handshake are ignored here.
 
-    async def _drain_capture(self, window: float) -> str:
+    async def _drain_capture(self, window: float, *, pump: bool = False) -> str:
         """Collect captured PrintJSON text for ``window`` seconds, then stop capturing.
 
-        The read loop must be running (or, during login, packets are read here). Admin results
-        arrive as one or more PrintJSON messages shortly after the command; we give them a moment.
+        Admin results arrive as one or more PrintJSON messages shortly after the command, so we give
+        them a moment. ``pump`` says who is reading the socket: only the login inside
+        ``connect_and_login`` runs before ``run_forever`` exists and has to read for itself. Every
+        other caller waits, because reading here as well would mean two concurrent ``recv()`` calls
+        on one websocket - which is precisely what a *later* login (an admin password set once we
+        were already in the room) would otherwise do.
         """
-        # If run_forever isn't driving reads yet (login happens before the loop starts), pump
-        # reads ourselves for the window.
         deadline = window
-        if self._loop_not_running():
+        if pump:
             await self._pump_reads(deadline)
         else:
             await asyncio.sleep(deadline)
         captured = self._capture or []
         self._capture = None
         return "\n".join(captured).strip()
-
-    def _loop_not_running(self) -> bool:
-        # During connect_and_login the read loop hasn't started, so we pump reads inline.
-        return not self.logged_in
 
     async def _pump_reads(self, window: float) -> None:
         assert self._ws is not None

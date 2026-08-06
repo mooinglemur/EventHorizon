@@ -32,7 +32,7 @@ from collections.abc import Awaitable, Callable
 
 from ..db import BindingStore, Status
 from . import feed
-from .client import AdminAuthError, RoomClient, RoomConnectError
+from .client import RoomClient, RoomConnectError
 from .protocol import FeedEvent
 from .resolver import NotYetLive, ResolveError, Resolver
 
@@ -56,7 +56,8 @@ class _ThreadConn:
 
     @property
     def live(self) -> bool:
-        return bool(self.client and self.client.logged_in)
+        """Joined the room, feed flowing. Not the same as being able to run ``!admin``."""
+        return bool(self.client and self.client.connected)
 
 
 class Supervisor:
@@ -130,14 +131,42 @@ class Supervisor:
             await conn.client.close()
 
     def is_live(self, thread_id: int) -> bool:
+        """In the room with the feed flowing. Says nothing about ``!admin`` - see ``admin_error``."""
         conn = self._conns.get(thread_id)
         return bool(conn and conn.live)
+
+    def admin_error(self, thread_id: int) -> str | None:
+        """Why ``!admin`` is unavailable on a connected thread, or None if it works (or we're out).
+
+        The client clears ``admin_error`` when a login succeeds, so it answers on its own.
+        """
+        conn = self._conns.get(thread_id)
+        return conn.client.admin_error if conn and conn.client else None
 
     def set_feed_mode(self, thread_id: int, mode: str) -> None:
         """Set the live feed filter for a thread (takes effect immediately if connected)."""
         conn = self._conns.get(thread_id)
         if conn is not None:
             conn.feed_mode = mode
+
+    async def authenticate(self, thread_id: int, password: str) -> bool:
+        """Take up an admin password that arrived after we joined, without leaving the room.
+
+        ``!admin login`` is only a chat line, so a thread already in the room upgrades in place -
+        the feed never stops and nobody sees a reconnect. A thread that *isn't* connected just gets
+        a normal bring-up, so the caller needn't know which state it was in.
+        """
+        conn = self._conns.get(thread_id)
+        if conn is None or conn.client is None or not conn.live:
+            self.start(thread_id)
+            return False
+        if conn.client.logged_in:
+            return True
+        if not await conn.client.login_admin(password):
+            return False
+        log.info("thread %s gained admin access without reconnecting", thread_id)
+        await self._say(thread_id, "🔑 Admin access granted - `!admin` commands work now.")
+        return True
 
     async def connect_now(self, thread_id: int) -> bool:
         """Try to connect right now and report whether the room ended up live.
@@ -156,8 +185,10 @@ class Supervisor:
     async def run_admin(self, thread_id: int, command: str) -> str:
         """Run an admin command, connecting on demand if the room is dormant.
 
-        A dormant thread is reconnected here (which re-resolves and re-scrapes the port first). If
-        the room can't be reached, raises NotLiveError.
+        A dormant thread is reconnected here (which re-resolves and re-scrapes the port first).
+        Raises NotLiveError if the room can't be reached at all. Being *in* the room without being
+        able to administer it is a different problem with a different fix, and the client raises
+        AdminAuthError (carrying the reason) for that one.
         """
         conn = self._conns.get(thread_id)
         if not (conn and conn.live):
@@ -254,11 +285,6 @@ class Supervisor:
             )
             try:
                 await client.connect_and_login()
-            except AdminAuthError as exc:
-                log.warning("thread %s admin auth failed: %s", thread_id, exc)
-                await client.close()
-                await self._store.set_status(thread_id, Status.PENDING)
-                return False
             except RoomConnectError as exc:
                 log.info("thread %s connect failed: %s (dormant; retry on demand)", thread_id, exc)
                 await client.close()
@@ -272,8 +298,15 @@ class Supervisor:
             conn.run_task = asyncio.create_task(
                 self._relay_until_drop(thread_id, client), name=f"ap-run-{thread_id}"
             )
+            # Say so when we joined but can't run !admin - otherwise the first admin command is
+            # where anyone finds out, and it isn't obvious that the feed working means little.
+            caveat = (
+                f" Admin commands are unavailable: {client.admin_error}."
+                if not client.logged_in
+                else ""
+            )
             await self._say(
-                thread_id, f"🟢 Connected to the room (`{resolved.host}:{resolved.port}`)."
+                thread_id, f"🟢 Connected to the room (`{resolved.host}:{resolved.port}`).{caveat}"
             )
             return True
 
