@@ -557,8 +557,8 @@ async def test_ping_moves_to_the_announcement_channel(bot):
     announce.send.assert_awaited_once()
     body = announce.send.await_args.args[0]
     assert body == (
-        "[\\[2026-07-12\\] Big Sync](<https://discord.com/channels/55/1234>) "
-        "closes <t:1783832340:R> organized by <@42> <@&77>"
+        "[2026-07-12] [Big Sync](<https://discord.com/channels/55/1234>) "
+        "closes <t:1783832340:R> organized by <@42> - <@&77>"
     )
     # The role is notified; the organizer is rendered but not pinged - the thread post pings them.
     allowed = announce.send.await_args.kwargs["allowed_mentions"]
@@ -622,8 +622,8 @@ async def test_the_announcement_is_edited_when_the_room_changes(bot):
     )
     existing.edit.assert_awaited_once()
     body = existing.edit.await_args.kwargs["content"]
-    # The link text follows the *thread title*, date prefix and all.
-    assert body.startswith("[\\[2026-07-12\\] Bigger Sync](<https://discord.com/channels/55/1234>)")
+    # The entry follows the *thread title*, date prefix and all - the date outside the link.
+    assert body.startswith("[2026-07-12] [Bigger Sync](<https://discord.com/channels/55/1234>)")
     assert "<@&77>" in body                       # the mention is kept on the edit
     announce.send.assert_not_awaited()            # edited in place, never re-posted
 
@@ -632,8 +632,8 @@ async def test_an_unchanged_announcement_is_not_edited(bot):
     announce = _text_channel()
     existing = _message(4242)
     existing.content = (
-        "[\\[2026-07-12\\] Big Sync](<https://discord.com/channels/55/1234>) "
-        "closes <t:1783832340:R> organized by <@42> <@&77>"
+        "[2026-07-12] [Big Sync](<https://discord.com/channels/55/1234>) "
+        "closes <t:1783832340:R> organized by <@42> - <@&77>"
     )
     announce.fetch_message = AsyncMock(return_value=existing)
     bot.announce_channels = {GUILD: ANNOUNCE}
@@ -690,7 +690,7 @@ async def test_a_reopened_rooms_announcement_says_closes_again(bot):
 async def test_the_announcement_credits_the_organizer(bot):
     body = await _announcement_after_refresh(bot, closed=False)
     # ...ahead of the role, which stays last so the ping reads as the trailing tag.
-    assert body.endswith(f"organized by <@{ORGANIZER}> <@&77>")
+    assert body.endswith(f"organized by <@{ORGANIZER}> - <@&77>")
 
 
 async def test_a_hand_renamed_thread_does_not_freeze_the_announcement(bot):
@@ -699,7 +699,7 @@ async def test_a_hand_renamed_thread_does_not_freeze_the_announcement(bot):
     body = await _announcement_after_refresh(
         bot, closed=False, room=_room(name="Bigger Sync"), thread_name="🔥 our big sync 🔥",
     )
-    assert body.startswith("[\\[2026-07-12\\] Bigger Sync](<https://discord.com/channels/55/1234>)")
+    assert body.startswith("[2026-07-12] [Bigger Sync](<https://discord.com/channels/55/1234>)")
 
 
 async def test_a_room_that_was_never_announced_is_not_chased(bot):

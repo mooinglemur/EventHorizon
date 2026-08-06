@@ -201,21 +201,29 @@ def _title_date(name: str, close: date | None) -> tuple[date | None, str]:
     return close, name
 
 
-def render_thread_title(room: LobbyOpenRoom, *, date_prefix: bool) -> str:
-    """The thread name for a tracked room - set once at creation, then owned by the creator.
+def title_parts(room: LobbyOpenRoom, *, date_prefix: bool) -> tuple[str | None, str]:
+    """A thread title's two halves: its ``YYYY-MM-DD`` date (or None) and the name that follows.
 
-    With the guild's date prefix on (the default), the name is prefixed ``[YYYY-MM-DD]``. Which date
-    that is comes from ``_title_date``: whatever the organiser already wrote into the room name if
-    they wrote one, else the room's UTC close date. Only a well-formed date at the *start* of the
-    name is taken out of it - one written mid-name is theirs and stays put. None of this touches the
-    room name as it appears inside the post body.
+    Kept separable because the announcement has to render them apart - see ``render_announcement``,
+    where the date must sit *outside* the masked link.
+
+    With the guild's date prefix on (the default), which date this is comes from ``_title_date``:
+    whatever the organiser already wrote into the room name if they wrote one, else the room's UTC
+    close date. Only a well-formed date at the *start* of the name is taken out of it - one written
+    mid-name is theirs and stays put. None of this touches the room name in the post body.
     """
     name = (room.name or "Archipelago lobby room").strip()
-    if date_prefix:
-        found, name = _title_date(name, utc_date(room.close_date))
-        if found:
-            name = f"[{found.isoformat()}] {name}".strip()
-    return name[:DISCORD_THREAD_NAME_LIMIT]
+    if not date_prefix:
+        return None, name
+    found, name = _title_date(name, utc_date(room.close_date))
+    return (found.isoformat() if found else None), name
+
+
+def render_thread_title(room: LobbyOpenRoom, *, date_prefix: bool) -> str:
+    """The thread name for a tracked room - set once at creation, then owned by the creator."""
+    date, name = title_parts(room, date_prefix=date_prefix)
+    title = f"[{date}] {name}".strip() if date else name
+    return title[:DISCORD_THREAD_NAME_LIMIT]
 
 
 # Inline Discord markdown specials. Escaping `[` and `]` is what kills masked-link injection:
@@ -258,29 +266,36 @@ def render_announcement(
     *,
     guild_id: int,
     thread_id: int,
-    title: str,
+    date_prefix: bool = True,
     closed: bool = False,
     organizer_id: int | None = None,
     ping_role_id: int | None = None,
 ) -> str:
     """The one-line entry for a guild's announcement channel.
 
-    ``[Thread Title](<thread link>) closes <relative time> organized by @them @role`` - deliberately
-    compact, since these stack up in a feed. The link text is the *thread's* title rather than the
-    bare room name, so the announcement carries the same ``[YYYY-MM-DD]`` prefix the thread does.
-    The link is angle-bracketed inside the markdown so Discord doesn't attach a preview embed to
-    every announcement.
+    ``[2026-08-15] [Room Name](<thread link>) closes <relative time> organized by @them - @role`` -
+    deliberately compact, since these stack up in a feed. It states the thread's title, but the date
+    sits **outside** the masked link on purpose: Discord does not process backslash escapes inside
+    link text, so an escaped ``\\[2026-08-15\\]`` renders its backslashes literally, and leaving the
+    brackets unescaped in there risks the ``]`` closing the link text early. Outside the link they
+    are plain text and need neither. The link itself is angle-bracketed so Discord doesn't attach a
+    preview embed to every announcement.
 
     Re-rendered and edited in place when the title, closing time, or closed-ness changes - including
     back to "closes" if the room is reopened, the same as the thread post. Editing never re-notifies,
     so the ping fires exactly once however often this is rewritten.
     """
-    parts = [f"[{safe_title(title)}](<{thread_url(guild_id, thread_id)}>)"]
+    date, name = title_parts(room, date_prefix=date_prefix)
+    link = f"[{safe_title(name)}](<{thread_url(guild_id, thread_id)}>)"
+    parts = [f"[{date}] {link}" if date else link]
     if room.close_date:
         parts.append(f"{'closed' if closed else 'closes'} <t:{room.close_date}:R>")
     if organizer_id:
         parts.append(f"organized by <@{organizer_id}>")
     if ping_role_id:
+        # Two mentions running together read as one name; a dash separates them when both are here.
+        if organizer_id:
+            parts.append("-")
         parts.append(f"<@&{ping_role_id}>")
     return " ".join(parts)
 

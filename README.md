@@ -159,11 +159,14 @@ channel to clear it. When set, each new tracked room gets one compact line there
 in its own thread:
 
 ```
-[[2026-08-15] Room Name](<link to the thread>) closes in 9 days organized by @them @Role
+[2026-08-15] [Room Name](<link to the thread>) closes in 9 days organized by @them - @Role
 ```
 
-The link text is the **thread's title**, not the bare room name, so the announcement carries the
-same `[YYYY-MM-DD]` prefix the thread does. It says `closes` until the close time passes and
+It states the **thread's title**, not the bare room name, so the announcement carries the same
+`[YYYY-MM-DD]` prefix the thread does - but the date sits **outside** the masked link deliberately.
+Discord does not process backslash escapes inside link text, so an escaped `\[2026-08-15\]` in there
+renders its backslashes visibly, and leaving the brackets unescaped risks the `]` closing the link
+text early. Outside the link they are plain text and need neither. It says `closes` until the close time passes and
 `closed` after - and back to `closes` if the room is reopened, the same as the thread post, since
 the wording is re-rendered from the room every poll rather than latched.
 

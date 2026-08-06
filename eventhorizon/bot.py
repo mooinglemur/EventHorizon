@@ -462,7 +462,7 @@ class EventHorizonBot(commands.Bot):
             room,
             guild_id=binding.guild_id,
             thread_id=binding.thread_id,
-            title=binding.managed_title or "",
+            date_prefix=self.date_prefix_enabled(binding.guild_id),
             organizer_id=binding.organizer_id,
             ping_role_id=role.id if role else None,
         )
@@ -494,9 +494,9 @@ class EventHorizonBot(commands.Bot):
         Edited in place rather than re-posted, so the feed keeps one entry per room and nobody is
         re-notified. Only reachable for rooms that were announced in the first place.
 
-        The title is re-rendered rather than read from ``managed_title``: a thread renamed by hand
-        freezes that field (the bot stops renaming), and the announcement is the bot's own message,
-        so it should keep stating the current room rather than freeze with it.
+        The title is re-rendered from the room rather than read from ``managed_title``: a thread
+        renamed by hand freezes that field (the bot stops renaming), and the announcement is the
+        bot's own message, so it should keep stating the current room rather than freeze with it.
         """
         if binding.announcement_message_id is None:
             return
@@ -507,7 +507,7 @@ class EventHorizonBot(commands.Bot):
             room,
             guild_id=binding.guild_id,
             thread_id=binding.thread_id,
-            title=render_thread_title(room, date_prefix=self.date_prefix_enabled(binding.guild_id)),
+            date_prefix=self.date_prefix_enabled(binding.guild_id),
             closed=closed,
             organizer_id=binding.organizer_id,
             ping_role_id=ping_role_id,

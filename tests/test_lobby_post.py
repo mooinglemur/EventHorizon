@@ -345,7 +345,7 @@ def test_match_forum_tags_respects_discords_five_tag_cap():
 def _announce(room=None, **kw):
     kw.setdefault("guild_id", 55)
     kw.setdefault("thread_id", 1234)
-    kw.setdefault("title", "Big Sync")
+    kw.setdefault("date_prefix", False)
     return render_announcement(room or _room(), **kw)
 
 
@@ -353,16 +353,20 @@ def test_announcement_is_one_compact_line():
     body = _announce(organizer_id=42, ping_role_id=77)
     assert body == (
         "[Big Sync](<https://discord.com/channels/55/1234>) closes <t:1783832340:R> "
-        "organized by <@42> <@&77>"
+        "organized by <@42> - <@&77>"
     )
 
 
-def test_announcement_link_text_is_the_thread_title_not_the_room_name():
-    # The title carries the date prefix; the room's own name does not.
-    body = _announce(title="[2026-07-12] Big Sync")
-    assert body.startswith(
-        "[\\[2026-07-12\\] Big Sync](<https://discord.com/channels/55/1234>)"
-    )
+def test_announcement_states_the_thread_title_with_the_date_outside_the_link():
+    # Discord does not process backslash escapes inside link text, so an escaped `\[date\]` in
+    # there would show its backslashes. Outside the link the brackets are plain text.
+    body = _announce(date_prefix=True)
+    assert body.startswith("[2026-07-12] [Big Sync](<https://discord.com/channels/55/1234>)")
+    assert "\\[" not in body
+
+
+def test_announcement_has_no_date_when_the_guild_turned_it_off():
+    assert _announce().startswith("[Big Sync](<https://discord.com/channels/55/1234>)")
 
 
 def test_a_closed_room_says_closed():
@@ -384,15 +388,19 @@ def test_announcement_without_an_organizer_omits_the_credit():
     assert "organized by" not in _announce()
 
 
+def test_the_dash_only_appears_between_two_mentions():
+    # Nothing to separate when only one of them is there.
+    assert _announce(ping_role_id=77).endswith("<t:1783832340:R> <@&77>")
+    assert _announce(organizer_id=42).endswith("organized by <@42>")
+
+
 def test_announcement_without_a_close_date_has_no_time_or_verb():
     body = _announce(_room(close_date=None), ping_role_id=77)
     assert body == "[Big Sync](<https://discord.com/channels/55/1234>) <@&77>"
 
 
 def test_announcement_names_an_unnamed_room():
-    assert "[Archipelago lobby room]" in _announce(
-        _room(name=None), title="Archipelago lobby room"
-    )
+    assert "[Archipelago lobby room]" in _announce(_room(name=None))
 
 
 def test_post_carries_the_ping_role_so_edits_cannot_drop_it():
@@ -416,13 +424,13 @@ def test_a_room_name_cannot_ping_from_the_post():
 
 def test_a_room_name_cannot_ping_from_the_announcement():
     # The title is the room's name with a prefix, so it is just as untrusted.
-    body = _announce(_room(name=EVIL), thread_id=1, title=EVIL)
+    body = _announce(_room(name=EVIL), thread_id=1)
     assert "@everyone" not in body
 
 
 def test_a_room_name_cannot_forge_a_link_in_the_announcement():
     # The whole point of escaping brackets: without it this breaks out of [name](<url>).
-    body = _announce(_room(name=FORGED_LINK), thread_id=1, title=FORGED_LINK)
+    body = _announce(_room(name=FORGED_LINK), thread_id=1)
     assert "\\[" in body and "\\]" in body
     # With escaped characters dropped, exactly one live `](` remains - the bot's own link.
     assert re.sub(r"\\.", "", body).count("](") == 1
