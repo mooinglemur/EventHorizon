@@ -110,7 +110,7 @@ own channel** - `/ap watch add #tag #channel [@role]` watches a hashtag, says wh
 channel, and each carries its own ping role. `/ap watch remove #tag` drops one; `/ap watch ping #tag
 [@role]` changes or clears just that hashtag's ping; `/ap watch announce [#channel]` routes new-room
 announcements (and their pings) to one channel; `/ap watch date_prefix on|off` toggles the
-thread-name date prefix (below); `/ap watch list` shows the whole config. Watching is active as soon
+thread-name date prefix (below, on by default); `/ap watch list` shows the whole config. Watching is active as soon
 as one hashtag is mapped - there is no separate channel step to complete.
 
 The watcher opens threads wherever a rule points, **independently of the `/ap` channel allowlist** -
