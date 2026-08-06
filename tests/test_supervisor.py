@@ -6,7 +6,7 @@ import pytest
 from cryptography.fernet import Fernet
 
 from eventhorizon.archipelago.client import AdminAuthError
-from eventhorizon.archipelago.resolver import Resolver
+from eventhorizon.archipelago.resolver import NotYetLive, Resolver
 from eventhorizon.archipelago.supervisor import NotLiveError, Supervisor
 from eventhorizon.crypto import SecretBox
 from eventhorizon.db import Binding, Source, Status
@@ -368,6 +368,81 @@ async def test_every_room_shares_one_data_package_store(store):
                 assert await _wait(lambda t=thread_id: sup.is_live(t))
                 clients.append(sup._conns[thread_id].client)
         assert clients[0]._data_package is clients[1]._data_package is sup._data_package
+    finally:
+        await sup.shutdown()
+        await resolver.close()
+
+
+async def test_an_unconfigured_thread_does_not_poll_forever(store):
+    """An auto-created thread nobody has run /ap slot on must cost nothing.
+
+    The watcher starts a bring-up as soon as the room URL appears, and without a slot that can never
+    succeed - so retrying once a minute for the life of the room is pure waste.
+    """
+    sup, resolver, _box = await _supervisor(store)
+    await store.upsert(Binding(thread_id=1, guild_id=9, source=Source.MANUAL,
+                               host="localhost", port=free_port()))  # no slot_name
+    try:
+        sup.start(1)
+        task = sup._conns[1].bringup_task
+        assert await _wait(lambda: task.done()), "must give up, not sit in the pending poll"
+        assert (await store.get(1)).status is Status.PENDING   # honest about why
+        assert not sup.is_live(1)
+    finally:
+        await sup.shutdown()
+        await resolver.close()
+
+
+class _NotHostedYet:
+    """A resolver for a room that exists but has no server yet - the signup-phase state."""
+
+    async def resolve(self, binding):
+        raise NotYetLive("not hosted yet")
+
+    async def close(self):
+        pass
+
+
+async def test_a_configured_thread_keeps_watching_for_its_room(store):
+    # The counterpart: a room mid-signup *will* come up on its own, so this one does keep polling.
+    sup = Supervisor(store=store, resolver=_NotHostedYet(), feed_sink=lambda tid, t: None)
+    await store.upsert(Binding(thread_id=1, guild_id=9, source=Source.LOBBY, slot_name="Bot",
+                               lobby_room_id="uuid-a"))
+    try:
+        sup.start(1)
+        await asyncio.sleep(0.5)
+        assert (await store.get(1)).status is Status.PENDING
+        assert not sup._conns[1].bringup_task.done(), "should still be waiting for the room"
+    finally:
+        await sup.shutdown()
+
+
+async def test_an_unconfigured_thread_does_not_poll_even_when_the_room_is_coming(store):
+    # Same "not hosted yet" state, but with no slot: nothing to wait *for*.
+    sup = Supervisor(store=store, resolver=_NotHostedYet(), feed_sink=lambda tid, t: None)
+    await store.upsert(Binding(thread_id=1, guild_id=9, source=Source.LOBBY,
+                               lobby_room_id="uuid-a"))
+    try:
+        sup.start(1)
+        assert await _wait(lambda: sup._conns[1].bringup_task.done())
+    finally:
+        await sup.shutdown()
+
+
+async def test_setting_the_slot_is_what_starts_it(store):
+    # Stopping early loses nothing: the action that makes the thread connectable starts it again.
+    port = free_port()
+    sup, resolver, _box = await _supervisor(store)
+    await store.upsert(Binding(thread_id=1, guild_id=9, source=Source.MANUAL,
+                               host="localhost", port=port))
+    try:
+        async with fake_ap_server(port):
+            sup.start(1)
+            assert await _wait(lambda: sup._conns[1].bringup_task.done())
+            assert not sup.is_live(1)
+            await store.set_slot_name(1, "Bot")   # what /ap slot does, then it restarts
+            await sup.restart(1)
+            assert await _wait(lambda: sup.is_live(1))
     finally:
         await sup.shutdown()
         await resolver.close()

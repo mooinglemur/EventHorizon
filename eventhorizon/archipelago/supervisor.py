@@ -237,12 +237,19 @@ class Supervisor:
 
         Once a room has been reachable and later drops, we do NOT loop here - reconnect is lazy
         (on demand via run_admin).
+
+        Polling is only for states the *world* can leave on its own - a room mid-signup that will
+        eventually be hosted. A thread nobody has finished configuring is not one of those: without
+        a spectator slot there is nothing to connect as, and no amount of waiting changes that. So
+        it stops instead of retrying once a minute forever. Nothing is lost by stopping, because
+        every action that could make it connectable (`/ap slot`, `/ap password`, a rebind,
+        `/ap connect`) starts a bring-up itself.
         """
         while thread_id in self._conns:
             if await self._try_bring_up(thread_id):
                 return  # live; feed relay running in the background
             binding = await self._store.get(thread_id)
-            if binding is None or binding.closed:
+            if binding is None or binding.closed or not binding.slot_name:
                 return
             if binding.status == Status.PENDING:
                 await asyncio.sleep(_PENDING_POLL)  # signup phase / no port yet - keep watching

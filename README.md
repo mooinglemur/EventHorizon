@@ -93,6 +93,15 @@ rejects costs nothing either: it stays in the room, still relaying.
 
 A thread stays `pending` until it has a slot name and (if the room requires one) a connect password.
 
+**Nothing connects until a thread is set up explicitly.** The slot is never guessed - the modal only
+*suggests* one (a YAML owned by the person running the command, else the room creator's, else the
+first submission), and someone has to confirm it. Until then the bot doesn't merely fail to connect,
+it doesn't keep trying: an unconfigured thread stops after one attempt rather than retrying every
+minute for the life of the room, which matters because the watcher opens threads on its own and most
+of them may never be configured. The pending **poll** is reserved for the one state the world can
+leave by itself - a room that exists but isn't hosted yet. Nothing is lost by stopping, since every
+action that could make a thread connectable starts a bring-up itself.
+
 ## Discord application setup (intents & permissions)
 
 **OAuth2 scopes** (invite the bot with both): `bot` and `applications.commands` (the latter lets the
