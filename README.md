@@ -152,15 +152,21 @@ channel to clear it. When set, each new tracked room gets one compact line there
 in its own thread:
 
 ```
-[Room Name](<link to the thread>) <relative closing time> @Role
+[[2026-08-15] Room Name](<link to the thread>) closes in 9 days organized by @them @Role
 ```
+
+The link text is the **thread's title**, not the bare room name, so the announcement carries the
+same `[YYYY-MM-DD]` prefix the thread does. It says `closes` until the close time passes and
+`closed` after - and back to `closes` if the room is reopened, the same as the thread post, since
+the wording is re-rendered from the room every poll rather than latched.
 
 The role pinged is the one on the matching hashtag's watch rule. **The ping happens in exactly one
 place**: with an announcement channel set the thread post carries no role mention, and without one
 the ping stays in the thread as before. If the configured channel has gone missing the bot falls
-back to pinging in the thread rather than dropping the notification.
+back to pinging in the thread rather than dropping the notification. The organizer is *mentioned*
+but deliberately not notified here - the thread's own post already pings them for the same room.
 
-That announcement is **edited in place** when the room's name or closing time changes - never
+That announcement is **edited in place** when the title, closing time, or closed-ness changes - never
 re-posted, so the channel keeps one line per room and nobody is notified twice (Discord does not
 notify on edits). The bot does **not** auto-publish (crosspost) in an announcement/news channel:
 publishing is capped at ~10 messages per hour per channel, and editing an already-published message

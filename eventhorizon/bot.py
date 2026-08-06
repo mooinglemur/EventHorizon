@@ -462,10 +462,16 @@ class EventHorizonBot(commands.Bot):
             room,
             guild_id=binding.guild_id,
             thread_id=binding.thread_id,
+            title=binding.managed_title or "",
+            organizer_id=binding.organizer_id,
             ping_role_id=role.id if role else None,
         )
+        # The role is notified; the organizer is only *rendered* as a mention. They are pinged by
+        # the thread's own post for this same room, and one event should not notify them twice.
+        # ``users=False`` is stated rather than left out: an unset AllowedMentions field is a truthy
+        # sentinel, so omitting it would leave the organizer ping riding on the client-wide default.
         allowed = (
-            discord.AllowedMentions(everyone=False, roles=[role])
+            discord.AllowedMentions(everyone=False, users=False, roles=[role])
             if role
             else discord.AllowedMentions.none()
         )
@@ -481,12 +487,16 @@ class EventHorizonBot(commands.Bot):
         return message.id
 
     async def _sync_announcement(
-        self, binding: Binding, room: LobbyOpenRoom, ping_role_id: int | None
+        self, binding: Binding, room: LobbyOpenRoom, ping_role_id: int | None, *, closed: bool
     ) -> None:
-        """Keep the announcement-channel entry current (its name and relative closing time).
+        """Keep the announcement-channel entry current: its title, closing time, and closes/closed.
 
         Edited in place rather than re-posted, so the feed keeps one entry per room and nobody is
         re-notified. Only reachable for rooms that were announced in the first place.
+
+        The title is re-rendered rather than read from ``managed_title``: a thread renamed by hand
+        freezes that field (the bot stops renaming), and the announcement is the bot's own message,
+        so it should keep stating the current room rather than freeze with it.
         """
         if binding.announcement_message_id is None:
             return
@@ -497,6 +507,9 @@ class EventHorizonBot(commands.Bot):
             room,
             guild_id=binding.guild_id,
             thread_id=binding.thread_id,
+            title=render_thread_title(room, date_prefix=self.date_prefix_enabled(binding.guild_id)),
+            closed=closed,
+            organizer_id=binding.organizer_id,
             ping_role_id=ping_role_id,
         )
         try:
@@ -614,7 +627,9 @@ class EventHorizonBot(commands.Bot):
         await self._sync_forum_tags(binding, room)
         await self._sync_room_up_post(binding, room)
         rule = self._rule_for(event.guild_id, event.matched)
-        await self._sync_announcement(binding, room, rule.ping_role_id if rule else None)
+        await self._sync_announcement(
+            binding, room, rule.ping_role_id if rule else None, closed=closed
+        )
 
     async def _sync_thread_title(self, binding: Binding, room: LobbyOpenRoom) -> None:
         """Keep the thread name in step with the room - unless someone has renamed it by hand.

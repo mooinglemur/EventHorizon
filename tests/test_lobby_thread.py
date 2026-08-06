@@ -557,9 +557,12 @@ async def test_ping_moves_to_the_announcement_channel(bot):
     announce.send.assert_awaited_once()
     body = announce.send.await_args.args[0]
     assert body == (
-        "[Big Sync](<https://discord.com/channels/55/1234>) <t:1783832340:R> <@&77>"
+        "[\\[2026-07-12\\] Big Sync](<https://discord.com/channels/55/1234>) "
+        "closes <t:1783832340:R> organized by <@42> <@&77>"
     )
-    assert announce.send.await_args.kwargs["allowed_mentions"].roles == [role]
+    # The role is notified; the organizer is rendered but not pinged - the thread post pings them.
+    allowed = announce.send.await_args.kwargs["allowed_mentions"]
+    assert allowed.roles == [role] and not allowed.users
 
     binding = bot.store.upsert.await_args.args[0]
     assert binding.ping_role_id is None          # nothing to re-render in the thread
@@ -619,7 +622,8 @@ async def test_the_announcement_is_edited_when_the_room_changes(bot):
     )
     existing.edit.assert_awaited_once()
     body = existing.edit.await_args.kwargs["content"]
-    assert body.startswith("[Bigger Sync](<https://discord.com/channels/55/1234>)")
+    # The link text follows the *thread title*, date prefix and all.
+    assert body.startswith("[\\[2026-07-12\\] Bigger Sync](<https://discord.com/channels/55/1234>)")
     assert "<@&77>" in body                       # the mention is kept on the edit
     announce.send.assert_not_awaited()            # edited in place, never re-posted
 
@@ -628,7 +632,8 @@ async def test_an_unchanged_announcement_is_not_edited(bot):
     announce = _text_channel()
     existing = _message(4242)
     existing.content = (
-        "[Big Sync](<https://discord.com/channels/55/1234>) <t:1783832340:R> <@&77>"
+        "[\\[2026-07-12\\] Big Sync](<https://discord.com/channels/55/1234>) "
+        "closes <t:1783832340:R> organized by <@42> <@&77>"
     )
     announce.fetch_message = AsyncMock(return_value=existing)
     bot.announce_channels = {GUILD: ANNOUNCE}
@@ -644,6 +649,57 @@ async def test_an_unchanged_announcement_is_not_edited(bot):
         binding=_bound(announcement_message_id=4242),
     )
     existing.edit.assert_not_awaited()
+
+
+async def _announcement_after_refresh(bot, *, closed, room=None, thread_name=None):
+    """Refresh a room that has an announcement, and hand back what the entry was edited to."""
+    announce = _text_channel()
+    existing = _message(4242)
+    existing.content = "stale"
+    announce.fetch_message = AsyncMock(return_value=existing)
+    bot.announce_channels = {GUILD: ANNOUNCE}
+    bot.watch_rules = {GUILD: {"mclabsync": WatchRule("mclabsync", FORUM, 77)}}
+    thread = _thread()
+    thread.name = thread_name or "[2026-07-12] Big Sync"
+    thread.send = AsyncMock()
+    thread.fetch_message = AsyncMock(return_value=_message())
+    bot.get_channel = MagicMock(side_effect=lambda cid: announce if cid == ANNOUNCE else thread)
+    room = room or _room()
+    await bot._refresh_lobby_thread(
+        _event(room, kind="updated"), room, closed=closed,
+        binding=_bound(announcement_message_id=4242),
+    )
+    return existing.edit.await_args.kwargs["content"]
+
+
+async def test_a_closed_rooms_announcement_says_closed(bot):
+    body = await _announcement_after_refresh(bot, closed=True)
+    assert "closed <t:1783832340:R>" in body
+    assert "closes" not in body
+
+
+async def test_a_reopened_rooms_announcement_says_closes_again(bot):
+    # Rooms come back: the lobby reopens one by pushing the close date out. The entry must follow
+    # rather than stay stuck on "closed", exactly as the thread post does.
+    reopened = _room(close_date=1784000000)
+    body = await _announcement_after_refresh(bot, closed=False, room=reopened)
+    assert "closes <t:1784000000:R>" in body
+    assert "closed" not in body
+
+
+async def test_the_announcement_credits_the_organizer(bot):
+    body = await _announcement_after_refresh(bot, closed=False)
+    # ...ahead of the role, which stays last so the ping reads as the trailing tag.
+    assert body.endswith(f"organized by <@{ORGANIZER}> <@&77>")
+
+
+async def test_a_hand_renamed_thread_does_not_freeze_the_announcement(bot):
+    # A hand-renamed thread is left alone and managed_title stops moving with it. The announcement
+    # is the bot's own message, though, so it keeps stating the current room.
+    body = await _announcement_after_refresh(
+        bot, closed=False, room=_room(name="Bigger Sync"), thread_name="🔥 our big sync 🔥",
+    )
+    assert body.startswith("[\\[2026-07-12\\] Bigger Sync](<https://discord.com/channels/55/1234>)")
 
 
 async def test_a_room_that_was_never_announced_is_not_chased(bot):

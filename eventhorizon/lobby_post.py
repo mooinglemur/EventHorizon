@@ -247,19 +247,28 @@ def render_announcement(
     *,
     guild_id: int,
     thread_id: int,
+    title: str,
+    closed: bool = False,
+    organizer_id: int | None = None,
     ping_role_id: int | None = None,
 ) -> str:
     """The one-line entry for a guild's announcement channel.
 
-    ``[Room Name](<thread link>) <relative close time> @role`` - deliberately compact, since these
-    stack up in a feed. The link is angle-bracketed inside the markdown so Discord doesn't attach a
-    preview embed to every announcement. Re-rendered and edited in place when the room's name or
-    closing time changes; editing never re-notifies, so the ping fires exactly once.
+    ``[Thread Title](<thread link>) closes <relative time> organized by @them @role`` - deliberately
+    compact, since these stack up in a feed. The link text is the *thread's* title rather than the
+    bare room name, so the announcement carries the same ``[YYYY-MM-DD]`` prefix the thread does.
+    The link is angle-bracketed inside the markdown so Discord doesn't attach a preview embed to
+    every announcement.
+
+    Re-rendered and edited in place when the title, closing time, or closed-ness changes - including
+    back to "closes" if the room is reopened, the same as the thread post. Editing never re-notifies,
+    so the ping fires exactly once however often this is rewritten.
     """
-    name = safe_title(room.name or "Archipelago lobby room")
-    parts = [f"[{name}](<{thread_url(guild_id, thread_id)}>)"]
+    parts = [f"[{safe_title(title)}](<{thread_url(guild_id, thread_id)}>)"]
     if room.close_date:
-        parts.append(f"<t:{room.close_date}:R>")
+        parts.append(f"{'closed' if closed else 'closes'} <t:{room.close_date}:R>")
+    if organizer_id:
+        parts.append(f"organized by <@{organizer_id}>")
     if ping_role_id:
         parts.append(f"<@&{ping_role_id}>")
     return " ".join(parts)

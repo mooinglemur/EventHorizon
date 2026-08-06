@@ -316,26 +316,56 @@ def test_match_forum_tags_respects_discords_five_tag_cap():
 # -- announcement-channel entry ----------------------------------------
 
 
+def _announce(room=None, **kw):
+    kw.setdefault("guild_id", 55)
+    kw.setdefault("thread_id", 1234)
+    kw.setdefault("title", "Big Sync")
+    return render_announcement(room or _room(), **kw)
+
+
 def test_announcement_is_one_compact_line():
-    body = render_announcement(_room(), guild_id=55, thread_id=1234, ping_role_id=77)
+    body = _announce(organizer_id=42, ping_role_id=77)
     assert body == (
-        "[Big Sync](<https://discord.com/channels/55/1234>) <t:1783832340:R> <@&77>"
+        "[Big Sync](<https://discord.com/channels/55/1234>) closes <t:1783832340:R> "
+        "organized by <@42> <@&77>"
     )
 
 
+def test_announcement_link_text_is_the_thread_title_not_the_room_name():
+    # The title carries the date prefix; the room's own name does not.
+    body = _announce(title="[2026-07-12] Big Sync")
+    assert body.startswith(
+        "[\\[2026-07-12\\] Big Sync](<https://discord.com/channels/55/1234>)"
+    )
+
+
+def test_a_closed_room_says_closed():
+    assert "closed <t:1783832340:R>" in _announce(closed=True)
+    assert "closes" not in _announce(closed=True)
+
+
+def test_a_reopened_room_says_closes_again():
+    # Nothing latches: the wording is rendered from the flag every time, so reopening reverts it.
+    assert "closes <t:1783832340:R>" in _announce(closed=False)
+
+
 def test_announcement_without_a_role_has_no_mention():
-    body = render_announcement(_room(), guild_id=55, thread_id=1234)
-    assert body == "[Big Sync](<https://discord.com/channels/55/1234>) <t:1783832340:R>"
+    body = _announce()
+    assert body == "[Big Sync](<https://discord.com/channels/55/1234>) closes <t:1783832340:R>"
 
 
-def test_announcement_without_a_close_date_has_no_time():
-    body = render_announcement(_room(close_date=None), guild_id=55, thread_id=1234, ping_role_id=77)
+def test_announcement_without_an_organizer_omits_the_credit():
+    assert "organized by" not in _announce()
+
+
+def test_announcement_without_a_close_date_has_no_time_or_verb():
+    body = _announce(_room(close_date=None), ping_role_id=77)
     assert body == "[Big Sync](<https://discord.com/channels/55/1234>) <@&77>"
 
 
 def test_announcement_names_an_unnamed_room():
-    assert "[Archipelago lobby room]" in render_announcement(
-        _room(name=None), guild_id=55, thread_id=1234
+    assert "[Archipelago lobby room]" in _announce(
+        _room(name=None), title="Archipelago lobby room"
     )
 
 
@@ -359,13 +389,14 @@ def test_a_room_name_cannot_ping_from_the_post():
 
 
 def test_a_room_name_cannot_ping_from_the_announcement():
-    body = render_announcement(_room(name=EVIL), guild_id=55, thread_id=1)
+    # The title is the room's name with a prefix, so it is just as untrusted.
+    body = _announce(_room(name=EVIL), thread_id=1, title=EVIL)
     assert "@everyone" not in body
 
 
 def test_a_room_name_cannot_forge_a_link_in_the_announcement():
     # The whole point of escaping brackets: without it this breaks out of [name](<url>).
-    body = render_announcement(_room(name=FORGED_LINK), guild_id=55, thread_id=1)
+    body = _announce(_room(name=FORGED_LINK), thread_id=1, title=FORGED_LINK)
     assert "\\[" in body and "\\]" in body
     # With escaped characters dropped, exactly one live `](` remains - the bot's own link.
     assert re.sub(r"\\.", "", body).count("](") == 1

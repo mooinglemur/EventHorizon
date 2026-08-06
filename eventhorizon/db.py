@@ -203,14 +203,16 @@ class BindingStore:
     async def _migrate(self) -> None:
         """Apply additive schema migrations for databases created by an older schema.
 
-        **Deliberately empty while this is greenfield.** No deployed database exists yet, so every
-        schema change is made in ``_SCHEMA`` alone and a fresh database gets it whole. The hook (and
-        ``_add_column_if_missing``) stays for the first change made *after* there is real data:
+        **This is no longer greenfield** (2026-08-06): a deployed database holds real bindings, so
+        ``_SCHEMA`` alone is not enough. It only builds a table that does not exist yet - Postgres
+        ignores it entirely for a table that does. Every schema change from here on needs its step
+        added below *before* the change ships, or the running bot dies in ``Binding.from_row`` with
+        a ``KeyError`` for the new column:
 
             await self._add_column_if_missing("thread_bindings", "new_column", "BIGINT")
 
         Note the limit of that helper - it only ever *adds*. Changing an existing column's type or
-        default needs its own ALTER here; ``_SCHEMA`` alone will not touch a table that exists.
+        default, backfilling it, or dropping one needs its own statement here.
         """
 
     async def _add_column_if_missing(self, table: str, column: str, decl: str) -> None:
