@@ -164,3 +164,28 @@ async def test_get_room_returns_only_what_it_is_used_for():
     await client.close()
     assert room.server_info.host == "h" and room.server_info.port == 1
     assert room.suggest_slot_name() == "Zelda"
+
+
+async def test_get_room_carries_the_archipelago_url():
+    """The only route to a host/port for an archipelago.gg room - the lobby hosts none itself."""
+    url = "https://archipelago.gg/room/abc"
+    def handler(request):
+        return httpx.Response(200, json={"id": "u1", "name": "Big Sync", "room_url": url})
+
+    client = _client_with(handler)
+    room = await client.get_room("u1")
+    await client.close()
+    assert room.room_url == url
+    assert room.server_info is None
+
+
+async def test_get_room_without_a_url_reports_none_not_empty():
+    # The lobby omits room_url entirely when unset, and serializes "" in some shapes; both mean
+    # "no URL", and the resolver tests `if not room_url`.
+    def handler(request):
+        return httpx.Response(200, json={"id": "u1", "name": "Big Sync", "room_url": ""})
+
+    client = _client_with(handler)
+    room = await client.get_room("u1")
+    await client.close()
+    assert room.room_url is None

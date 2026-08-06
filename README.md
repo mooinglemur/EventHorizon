@@ -21,10 +21,14 @@ it - reconnecting on the next command. On restart it connects to nothing until a
 
 Each thread is bound to a room through one of three sources (highest priority first):
 
-1. **`/ap lobby <room_uuid>`** - an [ap-lobby.ionium.us](https://ap-lobby.ionium.us) room. The bot
-   reads the current host/port from the lobby's `GET /api/room/<uuid>` API (structured, survives
-   port rotation). The room UUID is stable from signup day, so a thread can be bound days before
-   the Archipelago room is generated (it sits `pending` until the room goes live).
+1. **`/ap lobby <room_uuid>`** - an [ap-lobby.ionium.us](https://ap-lobby.ionium.us) room. The room
+   UUID is stable from signup day, so a thread can be bound days before the Archipelago room is
+   generated (it sits `pending` until then). Coordinates come from the lobby's
+   `GET /api/room/<uuid>`: its structured `server_info` when there is one, which covers rooms hosted
+   on the lobby itself, and otherwise the room's **archipelago.gg URL**, scraped as in (2). The
+   lobby doesn't talk to archipelago.gg's webhost, so for an archipelago.gg room that URL - set by
+   the organizer, and found either on the binding or on the room endpoint - is the only route to a
+   host and port.
 2. **`/ap room <url>`** (or auto-detect from the earliest privileged-role post) - an
    `archipelago.gg/room/<key>` link. The stable key is scraped for the current host/port.
 3. **`/ap bind <host:port>`** - manual coordinates for self-hosted rooms or as an override.

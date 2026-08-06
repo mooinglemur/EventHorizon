@@ -73,26 +73,47 @@ class Resolver:
         return Resolved(host, port, connect_password, admin_password)
 
     async def _resolve_lobby(self, binding: Binding) -> tuple[str, int]:
+        """Lobby ``server_info`` if there is any, else scrape the room's archipelago.gg page.
+
+        The scrape is not a fallback so much as *the* path in practice: the lobby's ``server_info``
+        describes rooms hosted on ionium itself, and it deliberately does not talk to
+        archipelago.gg's webhost - so for an archipelago.gg room the URL the organizer pasted into
+        the lobby is the only route to a host and port. The watcher already stores that URL on the
+        binding (and keeps chasing it through regenerations), which is what makes this reachable.
+
+        ``server_info`` still wins when present, so an ionium-hosted room needs no page fetch.
+        """
         if not binding.lobby_room_id:
             raise ResolveError("lobby binding missing room id")
         try:
             room = await self._lobby.get_room(binding.lobby_room_id)
         except LobbyApiError as exc:
             raise ResolveError(str(exc)) from exc
-        if room.server_info is None:
-            raise NotYetLive(f"lobby room {binding.lobby_room_id} has no server_info yet")
-        return room.server_info.host, room.server_info.port
+        if room.server_info is not None:
+            return room.server_info.host, room.server_info.port
+        # The listing's URL is stored on the binding; the room endpoint also carries one, gated on
+        # who is asking. Either will do - prefer whichever we have.
+        room_url = binding.room_url or room.room_url
+        if not room_url:
+            raise NotYetLive(
+                f"lobby room {binding.lobby_room_id} has no server_info and no room URL yet"
+            )
+        return await self._scrape_room_page(room_url)
 
     async def _resolve_url(self, binding: Binding) -> tuple[str, int]:
         if not binding.room_url:
             raise ResolveError("url binding missing room_url")
+        return await self._scrape_room_page(binding.room_url)
+
+    async def _scrape_room_page(self, room_url: str) -> tuple[str, int]:
+        """Fetch an archipelago.gg room page and read the connect target off it."""
         try:
-            resp = await self._http.get(binding.room_url)
+            resp = await self._http.get(room_url)
             resp.raise_for_status()
             body = resp.text
         except httpx.HTTPError as exc:
-            raise ResolveError(f"fetch {binding.room_url} failed: {exc}") from exc
-        return _scrape_host_port(body, binding.room_url)
+            raise ResolveError(f"fetch {room_url} failed: {exc}") from exc
+        return _scrape_host_port(body, room_url)
 
 
 def _scrape_host_port(html: str, room_url: str) -> tuple[str, int]:

@@ -98,17 +98,21 @@ class LobbyYaml:
 class LobbyRoom:
     """One room from ``GET /api/room/<uuid>``, fetched on demand rather than polled.
 
-    Used for the two things the listing can't answer: the room's current host/port (``server_info``)
-    and its YAML submissions (the ``/ap slot`` suggestion). Room *tracking* goes through the
-    listing, which computes hashtags server-side - deliberately, so there is only one implementation
-    of that rule and it is the lobby's.
+    Used for what the listing can't answer: the room's host/port (``server_info``), its YAML
+    submissions (the ``/ap slot`` suggestion), and its archipelago.gg URL. Room *tracking* goes
+    through the listing, which computes hashtags server-side - deliberately, so there is only one
+    implementation of that rule and it is the lobby's.
     """
 
     id: str
     name: str | None
-    server_info: ServerInfo | None
+    server_info: ServerInfo | None  # only ever set for rooms hosted on the lobby itself
     author_id: int | None = None  # room creator's Discord user id
     yamls: list[LobbyYaml] = field(default_factory=list)
+    # The organizer's archipelago.gg link. Gated server-side on admin token / author / having a
+    # YAML in the room, and absent until they set one. This is how a lobby binding made by hand
+    # (``/ap lobby <uuid>``, so no watcher-stored URL) still finds a host and port.
+    room_url: str | None = None
 
     def suggest_slot_name(self, prefer_discord_id: int | None = None) -> str | None:
         """Best-effort spectator slot suggestion: a submission owned by ``prefer_discord_id``
@@ -214,6 +218,7 @@ class LobbyClient:
             server_info=server_info,
             author_id=_as_int(data.get("author_id")),
             yamls=yamls,
+            room_url=data.get("room_url") or None,
         )
 
     async def list_open_rooms(self, closed_within: int = 0) -> list[LobbyOpenRoom]:
