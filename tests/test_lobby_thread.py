@@ -4,6 +4,7 @@ Covers the wiring the pure helpers can't: which channel a room's thread lands in
 forum tags applied at creation, and the binding written afterwards.
 """
 
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -997,3 +998,57 @@ async def test_removing_the_url_after_close_also_updates_the_post(bot):
     # The maintained post drops its Room line too, so post and announcement agree.
     edited = thread.fetch_message.return_value.edit.await_args.kwargs["content"]
     assert "🎮 Room:" not in edited
+
+
+# -- what gets logged --------------------------------------------------
+
+
+async def test_opening_a_thread_logs_the_tags_it_applied(bot, caplog):
+    sync = _forum_tag(10, "Sync")
+    channel = _forum_channel([sync])
+    bot.forum_tag_keywords = {FORUM: {10: ("sync",)}}
+    with caplog.at_level(logging.INFO, logger="eventhorizon.bot"):
+        await _run(bot, channel)
+    opened = [r.getMessage() for r in caplog.records if "opened thread" in r.getMessage()]
+    assert len(opened) == 1 and "Sync" in opened[0]
+
+
+async def test_a_refresh_that_changes_no_tags_says_nothing_about_tags(bot, caplog):
+    """The reported bug: on restart every room re-enters, and merely *recomputing* tags logged as
+    though the bot were retagging. Only a real change should say anything."""
+    sync = _forum_tag(10, "Sync")
+    parent = _forum_channel([sync])
+    thread = _thread(parent=parent, applied=[sync])
+    thread.name = "[2026-07-12] Big Sync"
+    thread.send = AsyncMock()
+    thread.fetch_message = AsyncMock(return_value=_message())
+    bot.forum_tag_keywords = {FORUM: {10: ("sync",)}}
+    bot.get_channel = MagicMock(return_value=thread)
+
+    with caplog.at_level(logging.INFO, logger="eventhorizon.bot"):
+        await bot._refresh_lobby_thread(
+            _event(_room(), kind="updated"), _room(), closed=False,
+            binding=_bound(applied_tag_ids=(10,)),
+        )
+    thread.edit.assert_not_awaited()                       # nothing actually applied...
+    assert not [r for r in caplog.records if "tag" in r.getMessage().lower()]   # ...and nothing said
+
+
+async def test_an_actual_retag_is_logged(bot, caplog):
+    sync, race = _forum_tag(10, "Sync"), _forum_tag(30, "Race")
+    parent = _forum_channel([sync, race])
+    thread = _thread(parent=parent, applied=[sync])
+    thread.name = "[2026-07-12] Big Sync"
+    thread.send = AsyncMock()
+    thread.fetch_message = AsyncMock(return_value=_message())
+    bot.forum_tag_keywords = {FORUM: {10: ("sync",), 30: ("race",)}}
+    bot.get_channel = MagicMock(return_value=thread)
+
+    with caplog.at_level(logging.INFO, logger="eventhorizon.bot"):
+        await bot._refresh_lobby_thread(
+            _event(_room(description="a #mclabsync race"), kind="updated"),
+            _room(description="a #mclabsync race"), closed=False,
+            binding=_bound(applied_tag_ids=(10,)),
+        )
+    thread.edit.assert_awaited_once()
+    assert [r for r in caplog.records if "tags +" in r.getMessage()]

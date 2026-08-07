@@ -29,6 +29,9 @@ _LEADING_SEPARATORS = re.compile(r"^[\s\-–—:|.,/]+")
 DAY_MONTH_TOLERANCE = timedelta(days=2)
 
 DISCORD_THREAD_NAME_LIMIT = 100
+# Discord's message-content cap, counted in *characters* rather than bytes - so a description full
+# of emoji costs no more than its length. Over it the API rejects the send outright.
+DISCORD_MESSAGE_LIMIT = 2000
 # Discord allows at most 5 tags applied to a forum thread.
 MAX_APPLIED_TAGS = 5
 
@@ -340,28 +343,46 @@ def render_lobby_post(
         lines.append(f"Closed {when}." if closed else f"Closes {when}.")
     if room.locked and not closed:
         lines.append("🔒 Submissions locked.")
+    head = "\n".join(lines)
+    # The blurb goes last on purpose - ">>>" quotes everything after it, so nothing may follow -
+    # which also makes it the part that absorbs the message limit for the whole post. Everything
+    # above is unbounded in principle: a name doubles in length when escaped, and a room may carry
+    # any number of hashtags. Handing the blurb what's left is what keeps a big room sendable.
     blurb = render_description(room.description)
-    if blurb:
-        # Last on purpose: ">>>" quotes everything after it, so nothing may follow.
-        lines.append(blurb)
-    return "\n".join(lines)
+    post = f"{head}\n{blurb}" if blurb else head
+    # Everything above the blurb is unbounded in principle - a name doubles in length when escaped,
+    # and a room may carry any number of hashtags - so the whole post is clipped as a last resort.
+    # A clipped post still says what the room is; over the limit the API rejects the send outright
+    # and the thread gets nothing at all.
+    return clip(post, DISCORD_MESSAGE_LIMIT)
 
 
 DESCRIPTION_LIMIT = 1000
 
 
+def clip(text: str, limit: int) -> str:
+    """``text`` cut to at most ``limit`` characters, ellipsised if anything was lost.
+
+    Drops a trailing lone backslash before appending, so a cut can't land mid-escape and leave a
+    ``\\`` escaping the ellipsis instead of being one.
+    """
+    if len(text) <= limit:
+        return text
+    return text[:limit - 1].rstrip("\\") + "…" if limit > 0 else ""
+
+
 def render_description(description: str | None) -> str:
     """The room's own blurb as a trailing block quote, trimmed if it runs long.
 
-    Truncation happens on the raw text and escaping after, so a cut can never land inside an escape
-    sequence. ``>>>`` quotes to the end of the message, which is why this goes last in the post.
+    ``DESCRIPTION_LIMIT`` is a *readability* cut, made on the raw text before escaping so it can
+    never land inside an escape sequence. The hard message-length limit is enforced once, over the
+    whole post, in ``render_lobby_post`` - doing it twice would mean two mechanisms for one
+    invariant, and only one of them ever observable.
     """
     text = (description or "").strip()
     if not text:
         return ""
-    if len(text) > DESCRIPTION_LIMIT:
-        text = text[:DESCRIPTION_LIMIT].rstrip() + "…"
-    return ">>> " + safe_description(text)
+    return ">>> " + safe_description(clip(text, DESCRIPTION_LIMIT))
 
 
 def render_room_announcement(room: LobbyOpenRoom) -> str:

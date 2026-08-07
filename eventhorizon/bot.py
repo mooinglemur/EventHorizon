@@ -429,8 +429,9 @@ class EventHorizonBot(commands.Bot):
             )
         await self.store.upsert(binding)
         log.info(
-            "lobby watch [guild %s]: opened thread %s in channel %s for room %s (#%s)",
+            "lobby watch [guild %s]: opened thread %s in channel %s for room %s (#%s) with tag(s) %s",
             event.guild_id, thread_id, rule.channel_id, event.room_id, rule.hashtag,
+            ", ".join(t.name for t in tags) or "none",
         )
         # A room already carrying its archipelago.gg link gets announced right away.
         await self._sync_room_up_post(binding, room)
@@ -585,19 +586,17 @@ class EventHorizonBot(commands.Bot):
         """Which of the channel's forum tags this room earns, per the admin's keyword map.
 
         Tags deleted from the channel since being mapped are simply skipped.
+
+        Says nothing: this is a pure computation, run on every refresh as well as at creation, and
+        logging here made a read-only recheck look like the bot was retagging. The two callers log
+        what they actually *do* - the tags applied to a new thread, and the +/- of a real retag.
         """
         keywords_by_tag = self.forum_tag_keywords.get(channel.id)
         if not keywords_by_tag:
             return []
         wanted = match_forum_tags(keywords_by_tag, room)
         by_id = {tag.id: tag for tag in channel.available_tags}
-        tags = [by_id[tag_id] for tag_id in wanted if tag_id in by_id]
-        if tags:
-            log.info(
-                "lobby watch: room %s earns forum tag(s) %s in channel %s",
-                room.id, ", ".join(t.name for t in tags), channel.id,
-            )
-        return tags
+        return [by_id[tag_id] for tag_id in wanted if tag_id in by_id]
 
     async def _refresh_lobby_thread(
         self,

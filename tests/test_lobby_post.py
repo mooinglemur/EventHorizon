@@ -4,6 +4,9 @@ import re
 from eventhorizon.db import WatchRule
 from eventhorizon.lobby_api import LobbyOpenRoom
 from eventhorizon.lobby_post import (
+    DESCRIPTION_LIMIT,
+    DISCORD_MESSAGE_LIMIT,
+    clip,
     keyword_matches,
     match_forum_tags,
     parse_keywords,
@@ -473,10 +476,10 @@ def test_description_cannot_ping():
 
 
 def test_a_long_description_is_trimmed():
-    body = render_description("x" * 900)
+    body = render_description("x" * (DESCRIPTION_LIMIT + 400))
     assert body.startswith(">>> ")
     assert body.endswith("…")
-    assert len(body) < 600
+    assert len(body) <= DESCRIPTION_LIMIT + len(">>> ") + 1
 
 
 def test_an_empty_description_adds_nothing():
@@ -500,3 +503,73 @@ def test_the_room_name_is_a_heading_on_its_own_line():
 
 def test_the_closed_title_is_a_heading_too():
     assert render_lobby_post(_room(), closed=True).startswith("# 🔒 Big Sync")
+
+
+# -- the post fits in a Discord message --------------------------------
+
+
+def _fat_room(**kw):
+    """Every unbounded part pushed at once: escaped name, many hashtags, mention-heavy blurb."""
+    kw.setdefault("name", "*" * 200)                       # escaping doubles this
+    kw.setdefault("description", "@everyone " * 100)       # each mention gains a zero-width space
+    kw.setdefault("hashtags", frozenset(f"hashtag{i:02d}" for i in range(20)))
+    kw.setdefault("room_url", "https://archipelago.gg/room/" + "z" * 40)
+    return _room(**kw)
+
+
+def _fat_post(room):
+    return render_lobby_post(room, closed=False, organizer_id=123456789012345678,
+                             ping_role_id=987654321098765432)
+
+
+def test_a_maximal_post_still_fits():
+    # Over 2000 the API rejects the whole send, so the post wouldn't appear at all.
+    assert len(_fat_post(_fat_room())) <= DISCORD_MESSAGE_LIMIT
+
+
+def test_the_blurb_is_what_gives_way():
+    # It is last and trimmable; everything above carries the facts people need.
+    room = _fat_room(hashtags=frozenset(f"mediumlengthhashtag{i:02d}" for i in range(30)))
+    body = _fat_post(room)
+    assert len(body) <= DISCORD_MESSAGE_LIMIT
+    assert body.endswith("…") and ">>> " in body     # trimmed, but still present
+    assert "🔗" in body and "Closes" in body          # the header survived intact
+
+
+def test_an_oversized_header_alone_is_still_sendable():
+    # A room may carry any number of hashtags; the blurb dropping out isn't always enough.
+    room = _fat_room(hashtags=frozenset(f"reallylonghashtagname{i:03d}" for i in range(60)))
+    body = _fat_post(room)
+    assert len(body) <= DISCORD_MESSAGE_LIMIT
+    assert ">>>" not in body, "the blurb should be dropped before the header is clipped"
+
+
+def test_a_clip_never_leaves_a_dangling_escape():
+    # A trailing backslash would escape the ellipsis instead of being one.
+    room = _fat_room(hashtags=frozenset(f"tag{i:04d}" for i in range(300)))
+    assert not _fat_post(room).rstrip("…").endswith("\\")
+
+
+def test_an_ordinary_room_is_untouched():
+    body = _fat_post(_room(description="A friendly weekly sync."))
+    assert body.endswith("A friendly weekly sync.")
+
+
+def test_clip_leaves_short_text_alone():
+    assert clip("short", 100) == "short"
+    assert clip("exact", 5) == "exact"
+
+
+def test_clip_ellipsises_what_it_cuts():
+    assert clip("abcdefgh", 5) == "abcd…"
+    assert len(clip("x" * 900, 100)) == 100
+
+
+def test_clip_never_leaves_a_backslash_escaping_the_ellipsis():
+    # The cut lands right after a `\`, which would escape the "…" instead of being one.
+    assert clip("ab\\cd", 4) == "ab…"
+
+
+def test_clip_with_no_room_yields_nothing():
+    assert clip("anything", 0) == ""
+
