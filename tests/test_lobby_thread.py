@@ -4,6 +4,7 @@ Covers the wiring the pure helpers can't: which channel a room's thread lands in
 forum tags applied at creation, and the binding written afterwards.
 """
 
+import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
@@ -1052,3 +1053,68 @@ async def test_an_actual_retag_is_logged(bot, caplog):
         )
     thread.edit.assert_awaited_once()
     assert [r for r in caplog.records if "tags +" in r.getMessage()]
+
+
+async def test_an_actual_post_edit_is_logged(bot, caplog):
+    """Every upkeep step logs what it changes; this one is the most frequent."""
+    thread = _thread()
+    thread.send = AsyncMock()
+    stale = _message()
+    stale.content = "stale"
+    thread.fetch_message = AsyncMock(return_value=stale)
+    bot.get_channel = MagicMock(return_value=thread)
+
+    with caplog.at_level(logging.INFO, logger="eventhorizon.bot"):
+        assert await bot._edit_managed_post(_bound(), "fresh body") is True
+    stale.edit.assert_awaited_once()
+    assert [r for r in caplog.records if "updated the post" in r.getMessage()]
+
+
+async def test_an_unchanged_post_is_neither_edited_nor_logged(bot, caplog):
+    # A closed room is refreshed every poll for a day - it must be silent when nothing changed.
+    thread = _thread()
+    same = _message()
+    same.content = "identical body"
+    thread.fetch_message = AsyncMock(return_value=same)
+    bot.get_channel = MagicMock(return_value=thread)
+
+    with caplog.at_level(logging.INFO, logger="eventhorizon.bot"):
+        assert await bot._edit_managed_post(_bound(), "identical body") is True
+    same.edit.assert_not_awaited()
+    assert not caplog.records
+
+
+# -- the watcher waits for the gateway cache ---------------------------
+
+
+async def test_the_watcher_does_not_poll_before_the_cache_is_ready(bot):
+    """setup_hook runs before READY. Polling cold means every channel/role lookup misses - and a
+    room entering on that first poll loses its announcement channel to a None lookup."""
+    ready = asyncio.Event()
+    bot.wait_until_ready = ready.wait
+    bot.lobby_watcher.start = MagicMock()
+    bot.config = _config(lobby_api_key="k", lobby_poll_seconds=20)
+
+    bot._start_lobby_watcher()
+    await asyncio.sleep(0)
+    bot.lobby_watcher.start.assert_not_called()   # still waiting on READY
+
+    ready.set()
+    await asyncio.sleep(0)
+    bot.lobby_watcher.start.assert_called_once()
+
+
+async def test_a_disabled_watcher_starts_nothing(bot):
+    bot.lobby_watcher.start = MagicMock()
+    bot.config = _config(lobby_api_key="k", lobby_poll_seconds=0)
+    bot._start_lobby_watcher()
+    assert bot._watcher_start_task is None
+    bot.lobby_watcher.start.assert_not_called()
+
+
+async def test_no_api_key_starts_nothing(bot):
+    bot.lobby_watcher.start = MagicMock()
+    bot.config = _config(lobby_api_key=None, lobby_poll_seconds=20)
+    bot._start_lobby_watcher()
+    assert bot._watcher_start_task is None
+    bot.lobby_watcher.start.assert_not_called()

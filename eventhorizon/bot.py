@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import replace
 from pathlib import Path
@@ -78,6 +79,8 @@ class EventHorizonBot(commands.Bot):
             on_event=self._on_lobby_event,
             interval=config.lobby_poll_seconds,
         )
+        # Holds the "wait for READY, then poll" task so close() can cancel it mid-wait.
+        self._watcher_start_task: asyncio.Task | None = None
 
     # -- lifecycle --------------------------------------------------------
 
@@ -97,7 +100,14 @@ class EventHorizonBot(commands.Bot):
         self._start_lobby_watcher()
 
     def _start_lobby_watcher(self) -> None:
-        """Start the lobby poll loop, unless disabled or unusable (no API key)."""
+        """Start the lobby poll loop, unless disabled or unusable (no API key).
+
+        Deferred until the gateway is READY. ``setup_hook`` runs *before* the cache is populated, so
+        a poll this early sees no channels, roles or guilds: every lookup misses, threads are
+        re-fetched over REST one at a time, and - worse - a room entering on that first poll finds
+        ``_announce_channel_for`` returning None and quietly falls back to pinging in the thread.
+        Waiting costs a second at boot and makes the first poll behave like every other one.
+        """
         if self.config.lobby_poll_seconds <= 0:
             log.info("lobby watcher disabled (AP_LOBBY_POLL_SECONDS <= 0)")
             return
@@ -106,6 +116,12 @@ class EventHorizonBot(commands.Bot):
                 "lobby watcher not started: no LOBBY_API_KEY (GET /api/rooms is admin-guarded)"
             )
             return
+        self._watcher_start_task = asyncio.create_task(
+            self._start_watcher_when_ready(), name="ap-lobby-watcher-start"
+        )
+
+    async def _start_watcher_when_ready(self) -> None:
+        await self.wait_until_ready()
         self.lobby_watcher.start()
 
     async def _on_app_command_error(
@@ -150,6 +166,8 @@ class EventHorizonBot(commands.Bot):
         log.info("removed from guild %s (%s)", guild.name, guild.id)
 
     async def close(self) -> None:
+        if self._watcher_start_task is not None:
+            self._watcher_start_task.cancel()  # may still be waiting on READY
         await self.lobby_watcher.stop()
         await self.supervisor.shutdown()
         await self.resolver.close()
@@ -764,6 +782,9 @@ class EventHorizonBot(commands.Bot):
             if message.content == body:
                 return True
             await message.edit(content=body, allowed_mentions=discord.AllowedMentions.none())
+            # Every other upkeep step logs the change it makes; this one is the most frequent, so
+            # its silence made a refresh that *did* something look identical to one that didn't.
+            log.info("lobby watch: updated the post in thread %s", binding.thread_id)
             return True
         except discord.HTTPException as exc:
             log.warning("lobby watch: failed to edit post in thread %s: %s", binding.thread_id, exc)
