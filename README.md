@@ -130,6 +130,7 @@ app register slash commands - global and guild).
 | Manage Threads | Edit a thread's name/state (e.g. set the thread title) |
 | Manage Channels | Edit the forum **channel's** topic/post-guidelines (broad permission - omit if you only edit thread titles) |
 | Manage Messages | Delete users' command messages (optional - wired for, but may go unused) |
+| Mention @everyone, @here and All Roles | **Ping a watch rule's role.** Needed only when that role isn't itself marked mentionable - without one or the other the mention renders but notifies nobody |
 | View Audit Log | Read the `bot_add` entry to make **whoever invited the bot** that server's initial admin (falls back to the server owner if absent) |
 
 No permission is needed to pop up **modals** (`/ap password`, `/ap slot`) - that's part of the
@@ -138,17 +139,21 @@ interaction flow.
 The table above is what EventHorizon actually uses today. The reference instance, however, is
 invited with a broader forward-looking set (voice, events, extra thread/moderation perms) so new
 features won't need re-authorization - see **Permissive Discord bot permissions** below for the full
-breakdown. That set is integer `7729013027368912`:
+breakdown. That set is integer `7729013027499984`:
 
 ```
-https://discord.com/oauth2/authorize?client_id=<YOUR_APP_ID>&scope=bot+applications.commands&permissions=7729013027368912
+https://discord.com/oauth2/authorize?client_id=<YOUR_APP_ID>&scope=bot+applications.commands&permissions=7729013027499984
 ```
 
-To invite with only the minimal, currently-used set instead, use `permissions=292057853072`.
+To invite with only the minimal, currently-used set instead, use `permissions=292057984144`.
 Regenerate either via Developer Portal → OAuth2 → URL Generator if you change the set.
 
-*Phase 2 (deferred) will additionally need **Mention Everyone** (to ping a non-mentionable role);
-**Create Public Threads** is already included in the permissive set above.*
+Both integers include **Mention @everyone, @here and All Roles** (bit `1 << 17`). Earlier revisions
+of this file omitted it from both while claiming the permissive set had it, which is worth knowing
+because the symptom is quiet: an announcement's role mention *renders* correctly and simply
+notifies no one. Already invited with an older link? Either re-invite with the integer above, grant
+the bot's role that permission in Server Settings, or tick "Allow anyone to @mention this role" on
+the role being pinged - any one of the three is enough.
 
 ## Commands
 
@@ -209,8 +214,9 @@ the tag. Threads are keyed to the lobby room UUID (`UNIQUE(guild_id, lobby_room_
 re-poll never double-creates - and a room matching *two* mapped hashtags still gets one thread, opened
 in the alphabetically-first matching hashtag's channel (logged at WARNING so the overlap is visible).
 Needs `LOBBY_API_KEY` (the listing endpoint is admin-guarded); tune the cadence with
-`AP_LOBBY_POLL_SECONDS` (0 disables). Pinging a role needs **Mention Everyone** (in the permissive
-perm set); creating threads needs **Create Public Threads** + **Send Messages in Threads**; pinning
+`AP_LOBBY_POLL_SECONDS` (0 disables). Pinging a role needs **Mention @everyone, @here and All
+Roles** unless that role is itself mentionable - lacking both, the mention renders and notifies
+nobody; creating threads needs **Create Public Threads** + **Send Messages in Threads**; pinning
 the post needs **Pin Messages** (a refused pin is logged, not fatal); keeping forum tags in step
 needs **Manage Threads**.
 
@@ -450,7 +456,7 @@ privileged user) and organizer-level permissions over a room's binding.
 
 These are the permissions that EventHorizon may end up using as it gets developed, so the reference instance of the bot has been created with this set of permissions.
 
-Integer: **7729013027368912**
+Integer: **7729013027499984**
 General Permissions:
 - View Audit Log
 - Manage Roles
@@ -461,6 +467,7 @@ General Permissions:
 - Moderate Members
 Text Permissions:
 - Send Messages
+- Mention @everyone, @here and All Roles
 - Create Public Threads
 - Create Private Threads
 - Send Messages in Threads

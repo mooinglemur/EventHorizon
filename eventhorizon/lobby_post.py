@@ -347,7 +347,7 @@ def render_lobby_post(
     return "\n".join(lines)
 
 
-DESCRIPTION_LIMIT = 500
+DESCRIPTION_LIMIT = 1000
 
 
 def render_description(description: str | None) -> str:
