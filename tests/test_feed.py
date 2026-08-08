@@ -13,6 +13,7 @@ CHAT = ev("Chat")
 CMD = ev("AdminCommandResult")
 JOIN = ev("Join")
 GOAL = ev("Goal")
+COUNTDOWN = ev("Countdown")
 ODD = ev("SomethingNew")  # a type this version doesn't know -> "other"
 
 ALL_MODES = ("all", "no-commands", "no-chat", "chat-only", "progress-only")
@@ -86,6 +87,16 @@ def test_category_presets():
 def test_progress_only_preset():
     assert F.event_passes("progress-only", GOAL)
     assert not F.event_passes("progress-only", CHAT) and not F.event_passes("progress-only", CMD)
+
+
+def test_a_countdown_is_console_output_not_progress():
+    """`/countdown` broadcasts `[Server]: 9`, `[Server]: 8`... one a second. It reads like a room
+    event, but it is command output, and grouping it under progress made the preset a spammy lie."""
+    assert F.category_of("Countdown") == "commands"
+    assert not F.event_passes("progress-only", COUNTDOWN)
+    assert not F.event_passes("no-commands", COUNTDOWN)
+    assert F.event_passes("all", COUNTDOWN)          # still relayed by the whole-feed preset
+    assert F.event_passes(F.to_mode({"commands"}), COUNTDOWN)
 
 
 def test_unknown_mode_relays_nothing():

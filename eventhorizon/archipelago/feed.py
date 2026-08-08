@@ -34,10 +34,13 @@ _CATEGORY: dict[str, str] = {
     "Goal": "progress",
     "Release": "progress",
     "Collect": "progress",
-    "Countdown": "progress",
     "CommandResult": "commands",
     "AdminCommandResult": "commands",
     "Tutorial": "commands",
+    # A `[Server]:` broadcast from the /countdown console command - and one message *per second*
+    # for its whole duration. Console output, not room progress, however much it reads like an
+    # event: grouping it under "progress" made `progress-only` a spammy lie.
+    "Countdown": "commands",
 }
 
 # Categories no filter can name. Not a matter of taste - each is relayable in principle and

@@ -428,7 +428,7 @@ class APCog(commands.Cog):
         chat="Relay chat",
         joins="Relay joins/leaves",
         progress="Relay goals/releases/collects",
-        commands="Relay command/server output",
+        commands="Relay command/server output, including /countdown",
     )
     @app_commands.choices(
         preset=[app_commands.Choice(name=label, value=value)
