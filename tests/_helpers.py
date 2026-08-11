@@ -30,6 +30,7 @@ async def fake_ap_server(
     players: list | None = None,
     slot_info: dict | None = None,
     data_package: dict | None = None,
+    close_on_data_package: bool = False,
 ):
     """Minimal MultiServer: greets, accepts any Connect, answers admin login/players.
 
@@ -37,7 +38,8 @@ async def fake_ap_server(
     ``data_package_requests`` - the games asked for, so a test can prove a cached game wasn't
     refetched). Pass ``login_reply="Password incorrect"`` for a room that refuses the admin
     password, and ``checksums``/``players``/``slot_info``/``data_package`` to give the room some
-    games and people.
+    games and people. ``close_on_data_package`` hangs up on the first GetDataPackage, the way a
+    server does when its reply is too big for a frame.
     """
     captured: dict = {"data_package_requests": []}
     room_info = {"cmd": "RoomInfo", "games": [], "tags": []}
@@ -57,6 +59,11 @@ async def fake_ap_server(
                 if pkt.get("cmd") == "GetDataPackage":
                     wanted = pkt.get("games") or []
                     captured["data_package_requests"].append(list(wanted))
+                    if close_on_data_package:
+                        # What a real server's transport does with an over-size reply: code 1009,
+                        # and the connection is gone rather than the request merely failing.
+                        await ws.close(code=1009, reason="message too big")
+                        return
                     games = {g: (data_package or {}).get(g, {}) for g in wanted}
                     await ws.send(json.dumps([{"cmd": "DataPackage", "data": {"games": games}}]))
                     continue

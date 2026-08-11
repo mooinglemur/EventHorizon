@@ -268,6 +268,42 @@ async def test_a_changed_checksum_is_refetched():
         await client.close()
 
 
+async def test_a_big_room_is_fetched_in_batches():
+    """A 90-game room's single reply exceeded the frame limit live and the server closed on us."""
+    port = free_port()
+    games = [f"Game {i:02d}" for i in range(25)]
+    checksums = {game: "v1" for game in games}
+    package = {game: {"item_name_to_id": {f"Sword {i}": 100 + i}} for i, game in enumerate(games)}
+    slot_info = {"1": {"game": games[0]}, "2": {"game": games[-1]}}
+
+    async with fake_ap_server(port, checksums=checksums, data_package=package,
+                              slot_info=slot_info) as captured:
+        client = _client(port)
+        await client.connect_and_login()
+        requests = captured["data_package_requests"]
+        assert [len(r) for r in requests] == [10, 10, 5]
+        assert sorted(g for r in requests for g in r) == games, "every game asked for exactly once"
+        # Every batch has to land, not just the one a single-request version would have got.
+        assert client.names.item_name(100, 1) == "Sword 0"
+        assert client.names.item_name(124, 2) == "Sword 24"
+        await client.close()
+
+
+async def test_losing_the_socket_mid_fetch_is_a_failed_connect():
+    """Unlike a timeout, a hangup means there is no room left to report as connected."""
+    port = free_port()
+    async with fake_ap_server(port, checksums={"OoT": "v1"}, close_on_data_package=True):
+        client = _client(port)
+        try:
+            await client.connect_and_login()
+        except RoomConnectError as exc:
+            assert "data package" in str(exc)
+        else:
+            raise AssertionError("a closed socket must not read as a connected room")
+        assert not client.connected
+        await client.close()
+
+
 async def test_a_room_with_no_games_asks_for_nothing():
     port = free_port()
     async with fake_ap_server(port) as captured:

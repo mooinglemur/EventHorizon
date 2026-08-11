@@ -31,6 +31,13 @@ log = logging.getLogger(__name__)
 # How long to collect PrintJSON output after issuing an admin command before returning it.
 _ADMIN_RESULT_WINDOW = 1.5
 
+# Games per GetDataPackage request. The server answers each request with one frame, and a big room
+# is genuinely big: a 90-game room produced a reply past the 4 MiB frame limit live (2026-08-10),
+# which the transport answers by closing the connection - so batching keeps the *room* alive, not
+# just the tables. Sized well under the limit for headroom, since one request per ~10 games is a
+# handful of round trips on connect and the results are cached to disk afterwards.
+DATA_PACKAGE_BATCH = 10
+
 FeedCallback = Callable[[FeedEvent], Awaitable[None]]
 
 
@@ -129,8 +136,9 @@ class RoomClient:
     async def _load_data_package(self, checksums: dict[str, str]) -> None:
         """Fill ``names.games`` from the cache, asking the server only for what's missing.
 
-        Best-effort by design: this is presentation, and a room whose tables we can't get is still
-        worth relaying with raw ids. Any failure here leaves us connected.
+        Mostly best-effort: this is presentation, and a room whose tables we can't get is still
+        worth relaying with raw ids, so a timeout or a malformed reply leaves us connected. Losing
+        the *socket* is different - see below.
         """
         for game, checksum in checksums.items():
             cached = self._data_package.get(game, checksum)
@@ -139,20 +147,30 @@ class RoomClient:
         wanted = self._data_package.missing(checksums)
         if not wanted:
             return
-        log.info("fetching data package for %s from %s:%s", ", ".join(wanted), self.host, self.port)
-        try:
-            await self._send(protocol.get_data_package_packet(wanted))
-            packet = await self._read_until({"DataPackage"})
-        except (TimeoutError, OSError, ConnectionClosed) as exc:
-            log.warning("data package fetch failed (ids will show as numbers): %s", exc)
-            return
-        games = (packet.get("data") or {}).get("games")
-        if not isinstance(games, dict):
-            log.warning("data package reply had no games; ids will show as numbers")
-            return
-        for game, raw in games.items():
-            if isinstance(game, str) and game in checksums:
-                self.names.games[game] = self._data_package.put(game, checksums[game], raw)
+        log.info(
+            "fetching data package for %d game(s) from %s:%s", len(wanted), self.host, self.port
+        )
+        log.debug("data package games: %s", ", ".join(wanted))
+        for start in range(0, len(wanted), DATA_PACKAGE_BATCH):
+            batch = wanted[start : start + DATA_PACKAGE_BATCH]
+            try:
+                await self._send(protocol.get_data_package_packet(batch))
+                packet = await self._read_until({"DataPackage"})
+            except ConnectionClosed as exc:
+                # An over-size reply is answered by *closing* the socket (1009), so this is not a
+                # cosmetic failure: the room is gone. Say so instead of reporting a live connection
+                # that the read loop would drop a moment later.
+                raise RoomConnectError(f"connection closed fetching data package: {exc}") from exc
+            except (TimeoutError, OSError) as exc:
+                log.warning("data package fetch failed (ids will show as numbers): %s", exc)
+                return
+            games = (packet.get("data") or {}).get("games")
+            if not isinstance(games, dict):
+                log.warning("data package reply had no games; ids will show as numbers")
+                return
+            for game, raw in games.items():
+                if isinstance(game, str) and game in checksums:
+                    self.names.games[game] = self._data_package.put(game, checksums[game], raw)
 
     async def _try_admin_login(self, *, pump: bool) -> None:
         """Best-effort ``!admin login`` during connect. Records why it didn't happen, never raises."""
