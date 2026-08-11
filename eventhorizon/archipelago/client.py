@@ -31,6 +31,13 @@ log = logging.getLogger(__name__)
 # How long to collect PrintJSON output after issuing an admin command before returning it.
 _ADMIN_RESULT_WINDOW = 1.5
 
+# Largest message we will accept. This is *our* cap, not the protocol's: websockets enforces it on
+# receive, and answers an over-size message by closing the connection with 1009 - so setting it too
+# low doesn't degrade a reply, it drops the room. 32 MiB is headroom for the one case batching
+# cannot help with, a single game whose tables don't fit in a frame; it stays finite so a broken or
+# hostile room can't make us buffer without bound.
+MAX_FRAME = 2**25
+
 # Games per GetDataPackage request. The server answers each request with one frame, and a big room
 # is genuinely big: a 90-game room produced a reply past the 4 MiB frame limit live (2026-08-10),
 # which the transport answers by closing the connection - so batching keeps the *room* alive, not
@@ -103,7 +110,7 @@ class RoomClient:
             uri = f"{scheme}://{self.host}:{self.port}"
             try:
                 self._ws = await websockets.connect(
-                    uri, open_timeout=15, ping_interval=30, max_size=2**22
+                    uri, open_timeout=15, ping_interval=30, max_size=MAX_FRAME
                 )
                 log.info("connected to %s", uri)
                 break
