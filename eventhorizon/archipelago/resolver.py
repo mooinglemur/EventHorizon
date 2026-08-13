@@ -43,6 +43,10 @@ class ResolveError(RuntimeError):
 _HOSTPORT_RE = re.compile(r"\b([a-z0-9.\-]+\.[a-z]{2,}):(\d{2,5})\b", re.IGNORECASE)
 _PORT_LABEL_RE = re.compile(r"port[^0-9]{0,12}(\d{2,5})", re.IGNORECASE)
 _ROOM_KEY_RE = re.compile(r"/room/([A-Za-z0-9\-]+)")
+
+# A link someone pasted without its scheme: host (dotted, optional port) then a path. The path is
+# required - a bare "archipelago.gg" names no room and should still be rejected.
+_SCHEMELESS_RE = re.compile(r"^[A-Za-z0-9.\-]+\.[A-Za-z]{2,}(?::\d{2,5})?/\S*$")
 _DEFAULT_AP_HOST = "archipelago.gg"
 
 
@@ -107,6 +111,10 @@ class Resolver:
 
     async def _scrape_room_page(self, room_url: str) -> tuple[str, int]:
         """Fetch an archipelago.gg room page and read the connect target off it."""
+        normalized = normalize_room_url(room_url)
+        if normalized is None:
+            raise ResolveError(f"not a usable room URL: {room_url}")
+        room_url = normalized
         try:
             resp = await self._http.get(room_url)
             resp.raise_for_status()
@@ -135,6 +143,24 @@ def _scrape_host_port(html: str, room_url: str) -> tuple[str, int]:
         return host, int(m.group(1))
 
     raise NotYetLive(f"no host:port found on {room_url} yet")
+
+
+def normalize_room_url(text: str) -> str | None:
+    """Tidy a pasted room link into something fetchable, or None if it isn't a link at all.
+
+    Browsers hide the scheme, so people paste what the address bar *shows*
+    (``archipelago.gg/room/<key>``); Discord's embed-suppressing ``<...>`` wrapper survives a
+    copy/paste too. Both are what someone meant, and both used to fail only later, at fetch time,
+    as an opaque resolve error. Anything that isn't http(s) is rejected here instead - the room
+    page is scraped over HTTP, so a ``ws://`` target could never have worked.
+    """
+    url = text.strip().strip("<>").strip()
+    if "://" not in url and _SCHEMELESS_RE.match(url):
+        url = f"https://{url}"
+    scheme, sep, rest = url.partition("://")
+    if not sep or scheme.lower() not in ("http", "https") or not rest:
+        return None
+    return url
 
 
 def extract_room_key(url: str) -> str | None:

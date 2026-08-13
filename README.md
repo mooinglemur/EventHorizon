@@ -63,7 +63,8 @@ Each thread is bound to a room through one of three sources (highest priority fi
    the organizer, and found either on the binding or on the room endpoint - is the only route to a
    host and port.
 2. **`/ap room <url>`** (or auto-detect from the earliest privileged-role post) - an
-   `archipelago.gg/room/<key>` link. The stable key is scraped for the current host/port.
+   `archipelago.gg/room/<key>` link, with or without the `https://` (a link pasted the way a
+   browser shows it works). The stable key is scraped for the current host/port.
 3. **`/ap bind <host:port>`** - manual coordinates for self-hosted rooms or as an override.
 
 Two more per-thread settings complete a binding:

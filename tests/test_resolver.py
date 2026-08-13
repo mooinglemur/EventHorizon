@@ -10,6 +10,7 @@ from eventhorizon.archipelago.resolver import (
     Resolver,
     _scrape_host_port,
     extract_room_key,
+    normalize_room_url,
 )
 from eventhorizon.crypto import SecretBox
 from eventhorizon.db import Binding, Source
@@ -39,6 +40,43 @@ def test_scrape_no_port_yet_raises():
 def test_extract_room_key():
     assert extract_room_key("https://archipelago.gg/room/AbC-123") == "AbC-123"
     assert extract_room_key("https://example.com/nope") is None
+
+
+def test_a_link_pasted_the_way_a_browser_shows_it_gets_its_scheme_back():
+    assert normalize_room_url("archipelago.gg/room/abc") == "https://archipelago.gg/room/abc"
+    assert normalize_room_url("  www.archipelago.gg/room/abc  ") == (
+        "https://www.archipelago.gg/room/abc"
+    )
+    assert normalize_room_url("<https://archipelago.gg/room/abc>") == (
+        "https://archipelago.gg/room/abc"
+    )
+    assert normalize_room_url("myhost.example:8080/room/abc") == (
+        "https://myhost.example:8080/room/abc"
+    )
+
+
+def test_an_existing_scheme_is_left_alone():
+    assert normalize_room_url("http://archipelago.gg/room/abc") == "http://archipelago.gg/room/abc"
+    assert normalize_room_url(AP_URL) == AP_URL
+
+
+def test_what_is_not_a_room_link_is_still_refused():
+    # The point of the path requirement: adding a scheme must not turn any old word into a URL.
+    assert normalize_room_url("please bind the room") is None
+    assert normalize_room_url("archipelago.gg") is None
+    assert normalize_room_url("") is None
+    # Scraping is an HTTP GET, so a websocket target could never have worked.
+    assert normalize_room_url("ws://archipelago.gg:38281") is None
+
+
+async def test_a_url_stored_without_its_scheme_still_resolves():
+    """Bindings saved before the scheme was filled in shouldn't need re-binding by hand."""
+    resolver = _resolver()
+    resolved = await resolver.resolve(
+        _binding(source=Source.URL, lobby_room_id=None, room_url="archipelago.gg/room/abc")
+    )
+    assert (resolved.host, resolved.port) == ("archipelago.gg", 38281)
+    assert resolver.fetched == ["https://archipelago.gg/room/abc"]
 
 
 # -- resolving a binding ----------------------------------------------

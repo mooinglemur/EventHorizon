@@ -16,7 +16,7 @@ from discord.ext import commands
 from .. import audit
 from ..archipelago import feed
 from ..archipelago.client import AdminAuthError
-from ..archipelago.resolver import extract_room_key
+from ..archipelago.resolver import normalize_room_url
 from ..archipelago.supervisor import NotLiveError
 from ..db import Binding, Source, Status, WatchRule
 from ..lobby_api import LobbyApiError, normalize_hashtag
@@ -272,17 +272,20 @@ class APCog(commands.Cog):
         await self._save_and_start(interaction, binding, note="Will connect once the room is hosted.")
 
     @ap.command(name="room", description="Bind this thread to an archipelago.gg room URL.")
-    @app_commands.describe(url="An https://archipelago.gg/room/<key> link.")
+    @app_commands.describe(url="An archipelago.gg/room/<key> link (https:// optional).")
     async def room(self, interaction: discord.Interaction, url: str) -> None:
         thread = await _require_thread(interaction)
         if thread is None:
             return
-        url = url.strip()
-        if extract_room_key(url) is None and "://" not in url:
+        normalized = normalize_room_url(url)
+        if normalized is None:
             await interaction.response.send_message(
-                "That doesn't look like a room URL.", ephemeral=True
+                "That doesn't look like a room URL. Paste the room link, e.g. "
+                "`https://archipelago.gg/room/<key>` - the `https://` is optional.",
+                ephemeral=True,
             )
             return
+        url = normalized
         binding = Binding(
             thread_id=thread.id,
             guild_id=interaction.guild_id or 0,
