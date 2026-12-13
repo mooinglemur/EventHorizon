@@ -220,8 +220,12 @@ class LobbyWatcher:
         interval: float = 60.0,
         closed_window: int = CLOSED_WINDOW_SECONDS,
         clock: Callable[[], float] = time.time,
+        after_poll: Callable[[], Awaitable[object]] | None = None,
     ) -> None:
         self._lobby = lobby
+        # More lobby work on the same cadence (the guild checks); runs whether or not the room
+        # poll succeeded, so one endpoint failing doesn't stall the other.
+        self._after_poll = after_poll
         self._watched = watched_provider
         self._on_event = on_event
         self._interval = interval
@@ -257,6 +261,11 @@ class LobbyWatcher:
                 log.warning("lobby watcher poll failed: %s", exc)
             except Exception:  # never let the loop die on an unexpected error
                 log.exception("lobby watcher poll raised")
+            if self._after_poll is not None:
+                try:
+                    await self._after_poll()
+                except Exception:
+                    log.exception("lobby watcher follow-up raised")
             await asyncio.sleep(self._interval)
 
     async def poll_once(self) -> list[WatchEvent]:

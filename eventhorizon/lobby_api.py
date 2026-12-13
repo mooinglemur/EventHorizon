@@ -1,8 +1,13 @@
 """Client for the ionium lobby API (ap-lobby.ionium.us).
 
 Auth is the shared ADMIN_TOKEN sent as ``X-Api-Key`` - the same mechanism the ``community-ap-tools``
-crate uses against this API. Today the only endpoint we need is ``GET /api/room/<uuid>``, which
-returns room metadata plus ``server_info { host, port }`` once the room is hosted (null before then).
+crate uses against this API. Endpoints used:
+
+- ``GET /api/rooms`` - the open-room listing the watcher polls (admin-guarded).
+- ``GET /api/room/<uuid>`` - one room's metadata plus ``server_info { host, port }`` once the room
+  is hosted (null before then); fetched on demand.
+- ``GET``/``POST /api/guild_checks`` - YAMLs whose uploader the bot checks for membership of the
+  room's Discord server, and the results (admin-guarded; see ``guild_checks``).
 """
 
 from __future__ import annotations
@@ -11,6 +16,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from enum import StrEnum
 
 import httpx
 
@@ -149,8 +155,48 @@ class LobbyOpenRoom:
     room_url: str | None = None
 
 
+class GuildStatus(StrEnum):
+    """What the bot found about a YAML's owner, as ``POST /api/guild_checks`` takes it.
+
+    The lobby rejects the whole request (422) on any other value, so this set must match its
+    ``GuildCheckStatus`` exactly.
+    """
+
+    MEMBER = "member"  # in the server, screening passed
+    NOT_MEMBER = "not_member"  # fetch_member -> 404 Unknown Member
+    PENDING = "pending"  # a member who hasn't passed Membership Screening
+    BOT_NOT_IN_GUILD = "bot_not_in_guild"  # can't check: the bot isn't in the server
+    # Can't check: the room's author isn't in the server, and the bot won't tell anyone who is in
+    # a server they aren't in themselves.
+    AUTHOR_NOT_IN_GUILD = "author_not_in_guild"
+
+
+@dataclass(frozen=True)
+class GuildCheck:
+    """One YAML ``GET /api/guild_checks`` asks the bot to check: is ``owner_id`` in ``guild_id``?"""
+
+    yaml_id: str
+    room_id: str
+    guild_id: int
+    owner_id: int
+    room_author_id: int
+
+
+@dataclass(frozen=True)
+class GuildCheckResult:
+    """The answer for one ``GuildCheck``. ``guild_id`` and ``owner_id`` echo the listing exactly:
+    the lobby ignores a result about a server or owner the YAML no longer has."""
+
+    yaml_id: str
+    guild_id: int
+    owner_id: int
+    status: GuildStatus
+
+
 class LobbyApiError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status  # the HTTP status, when the lobby answered at all
 
 
 def _is_room(item: object) -> bool:
@@ -177,6 +223,29 @@ def _parse_open_room(item: dict) -> LobbyOpenRoom:
         author_id=_as_int(item.get("author_id")),
         hashtags=frozenset(tags),
         room_url=room_url or extract_ap_room_url(description),
+    )
+
+
+def _parse_guild_check(item: object) -> GuildCheck | None:
+    """One ``/api/guild_checks`` entry, or None if any field is missing or not an id."""
+    if not isinstance(item, dict) or not item.get("yaml_id") or not item.get("room_id"):
+        return None
+
+    def snowflake(key: str) -> int | None:
+        value = item.get(key)
+        return None if isinstance(value, bool) else _as_int(value)
+
+    guild_id, owner_id, room_author_id = (
+        snowflake(k) for k in ("guild_id", "owner_id", "room_author_id")
+    )
+    if guild_id is None or owner_id is None or room_author_id is None:
+        return None
+    return GuildCheck(
+        yaml_id=str(item["yaml_id"]),
+        room_id=str(item["room_id"]),
+        guild_id=guild_id,
+        owner_id=owner_id,
+        room_author_id=room_author_id,
     )
 
 
@@ -234,20 +303,67 @@ class LobbyClient:
         default), so a missing/bad key surfaces here instead of silently fetching an HTML page.
         """
         params = {"closed_within": closed_within} if closed_within else None
+        data = await self._admin_json("GET", "/api/rooms", params=params)
+        return [_parse_open_room(item) for item in data.get("rooms", []) if _is_room(item)]
+
+    async def list_guild_checks(self, limit: int) -> list[GuildCheck]:
+        """YAMLs to check against their room's Discord server (admin-guarded).
+
+        Never-checked YAMLs come first, then checks older than an hour in rooms that are open or
+        recently closed. A page of ``limit`` entries means there may be more. A lobby that predates
+        the endpoint answers 404, raised as ``LobbyApiError`` with ``status=404``.
+        """
+        data = await self._admin_json("GET", "/api/guild_checks", params={"limit": limit})
+        checks = []
+        for item in data.get("checks", []):
+            check = _parse_guild_check(item)
+            if check is None:
+                log.warning("lobby guild_checks: skipping malformed entry %r", item)
+                continue
+            checks.append(check)
+        return checks
+
+    async def post_guild_checks(self, results: list[GuildCheckResult]) -> int:
+        """Send results for listed YAMLs; returns how many the lobby stored (deleted YAMLs and all
+        but the last result per YAML are dropped). At most 1000 per request."""
+        body = {
+            "results": [
+                {
+                    "yaml_id": r.yaml_id,
+                    "guild_id": r.guild_id,
+                    "owner_id": r.owner_id,
+                    "status": str(r.status),
+                }
+                for r in results
+            ]
+        }
+        data = await self._admin_json("POST", "/api/guild_checks", json=body)
+        return _as_int(data.get("stored")) or 0
+
+    async def _admin_json(self, method: str, path: str, **kwargs) -> dict:
+        """One admin-guarded request, returning its JSON object.
+
+        Without a valid key the lobby redirects to login (HTTP 303) rather than returning JSON, so
+        any non-200 is an error. Redirects are NOT followed (httpx default), so a missing/bad key
+        surfaces here instead of silently fetching an HTML page.
+        """
+        what = f"lobby {method} {path}"
         try:
-            resp = await self._http.get("/api/rooms", params=params)
+            resp = await self._http.request(method, path, **kwargs)
         except httpx.HTTPError as exc:
-            raise LobbyApiError(f"lobby GET /api/rooms failed: {exc}") from exc
+            raise LobbyApiError(f"{what} failed: {exc}") from exc
         if resp.status_code != 200:
             raise LobbyApiError(
-                f"lobby GET /api/rooms returned HTTP {resp.status_code} "
-                "(check LOBBY_API_KEY / admin access)"
+                f"{what} returned HTTP {resp.status_code} (check LOBBY_API_KEY / admin access)",
+                status=resp.status_code,
             )
         try:
             data = resp.json()
         except ValueError as exc:
-            raise LobbyApiError("lobby GET /api/rooms returned a non-JSON body") from exc
-        return [_parse_open_room(item) for item in data.get("rooms", []) if _is_room(item)]
+            raise LobbyApiError(f"{what} returned a non-JSON body", status=200) from exc
+        if not isinstance(data, dict):
+            raise LobbyApiError(f"{what} returned JSON that isn't an object", status=200)
+        return data
 
     # Hook for a future lobby endpoint that could deliver the server password directly.
     # Not implemented server-side yet; see the Phase 1 "password provisioning gap".

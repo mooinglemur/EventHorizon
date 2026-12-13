@@ -18,6 +18,7 @@ from .archipelago.supervisor import Supervisor
 from .config import Config
 from .crypto import SecretBox
 from .db import Binding, BindingStore, Source, Status, WatchRule
+from .guild_checks import GuildChecker, fetch_guild_member
 from .lobby_api import LobbyClient, LobbyOpenRoom
 from .lobby_post import (
     match_forum_tags,
@@ -37,6 +38,11 @@ class EventHorizonBot(commands.Bot):
     def __init__(self, config: Config) -> None:
         intents = discord.Intents.default()
         intents.message_content = True  # needed to read posts for auto-detect
+        # Privileged: must also be on in the Developer Portal, or login fails. Every new gateway
+        # session downloads each server's member list, and joins/leaves/updates keep it current
+        # (including `pending` when someone passes screening), so the lobby's guild checks and the
+        # organizer lookup are cache hits instead of a REST call each.
+        intents.members = True
         super().__init__(
             command_prefix=commands.when_mentioned,
             intents=intents,
@@ -73,11 +79,14 @@ class EventHorizonBot(commands.Bot):
             # Persisted under the data dir so a restart doesn't refetch every game's tables.
             data_package=DataPackageStore(Path(config.data_dir) / "datapackage"),
         )
+        self.guild_checker = GuildChecker(lobby=self.lobby, get_guild=self.get_guild)
         self.lobby_watcher = LobbyWatcher(
             lobby=self.lobby,
             watched_provider=self._active_watched_hashtags,
             on_event=self._on_lobby_event,
             interval=config.lobby_poll_seconds,
+            # Same cadence: flag lobby YAMLs whose uploader isn't in the room's Discord server.
+            after_poll=self.guild_checker.run_once,
         )
         # Holds the "wait for READY, then poll" task so close() can cancel it mid-wait.
         self._watcher_start_task: asyncio.Task | None = None
@@ -357,18 +366,13 @@ class EventHorizonBot(commands.Bot):
     ) -> discord.Member | None:
         """The room creator as a member of this guild, or None if they aren't one.
 
-        Uses the member cache when the members intent is on, else a single REST lookup (which does
-        not need the privileged intent). A room whose creator isn't here is skipped entirely.
+        Uses the member cache (complete, with the members intent), falling back to a single REST
+        lookup on a miss. A room whose creator isn't here is skipped entirely.
         """
         if not room.author_id:
             return None
-        member = guild.get_member(room.author_id)
-        if member is not None:
-            return member
         try:
-            return await guild.fetch_member(room.author_id)
-        except discord.NotFound:
-            return None
+            return await fetch_guild_member(guild, room.author_id)
         except discord.HTTPException as exc:
             log.warning(
                 "lobby watch [guild %s]: member lookup for %s failed: %s",

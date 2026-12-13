@@ -113,11 +113,12 @@ app register slash commands - global and guild).
 - **Message Content** - enable this. The bot uses it to read message bodies for auto-detecting an
   `archipelago.gg/room/…` link in a thread's posts. If you never use auto-detect, you can leave it
   off (`/ap room` / `/ap bind` don't need it). It does **not** need history - just current posts.
-- **Server Members** - not needed by Phase 1 (`interaction.user` already carries the member's roles,
-  and the guild owner id comes with the guild object). It is **enabled on the reference app** ahead of
-  a future per-multiworld-role feature that will match lobby-YAML Discord IDs to guild members - but
-  the bot code doesn't request it yet (`Intents.default()` omits it; a future change sets
-  `intents.members = True`).
+- **Server Members** - **enable this.** The bot requests it (`intents.members = True`), and Discord
+  refuses the login if it isn't also enabled in the Portal. With it, every new gateway session
+  downloads each server's member list, and joins, leaves and member updates keep that list current,
+  so the lobby YAML review's membership checks and the room-organizer lookup are answered from the
+  cache instead of one REST call each. The cost is that download: startup waits for it, and the
+  member lists stay in memory.
 - **Presence** - **not** needed.
 
 **Bot permissions** (grant to the bot's role in the forum channels it manages):
@@ -338,6 +339,41 @@ channels with `/ap access channel_add #channel` (forum or text), `/ap` is restri
 those channels (binding and admin commands elsewhere are refused). Removing the last allowed channel
 returns to the "any thread" default. (Access-control is nested under `/ap access` to stay within
 Discord's 25-subcommand-per-command limit.)
+
+## Lobby YAML review: is the uploader in the server?
+
+A lobby room can name a Discord server (`discord_guild_id`), and its review tab then flags YAMLs
+whose uploader isn't a member of it. The lobby can't see who is in a server, so the bot answers for
+it ([eventhorizon/guild_checks.py](eventhorizon/guild_checks.py)). On the same loop and cadence as
+the room poll (`AP_LOBBY_POLL_SECONDS`, needs `LOBBY_API_KEY`), it fetches
+`GET /api/guild_checks`, looks each uploader up, and sends the answers to `POST /api/guild_checks`.
+A full page is followed by another fetch in the same tick, at most 4 pages. The lobby lists YAMLs
+never checked first, then re-lists each one hourly while its room is open or closed less than 7
+days. A lobby without the endpoint answers 404, which is logged once and is otherwise harmless.
+
+| answer | when | the review shows |
+|---|---|---|
+| `member` | in the server, screening passed | nothing |
+| `not_member` | Discord says 404 Unknown Member | red "Not in the Discord server" |
+| `pending` | a member who hasn't passed Membership Screening | amber "Hasn't passed screening" |
+| `bot_not_in_guild` | the bot isn't in that server | a notice: someone has to add the bot |
+| `author_not_in_guild` | the room's creator isn't in that server | a notice |
+
+Three rules keep this safe:
+
+- **Bot not in the server** is read from the gateway's guild list and never asked of the API.
+  Discord answers 403 there, and 401/403/429 responses count toward the 10,000-per-10-minutes
+  invalid-request limit that gets the bot's IP banned by Cloudflare.
+- **The room's creator is checked first.** If they aren't in the server, every YAML of the room is
+  `author_not_in_guild` and no uploader is looked up. Otherwise anyone could create a room naming
+  some server and learn who is in it.
+- **A lookup that fails is never reported.** A 5xx, timeout or other error leaves that YAML out of
+  the POST, and the lobby lists it again next tick. Reporting it as `not_member` would flag a player
+  for Discord's outage.
+
+For this the bot only has to be **in** the server. Inviting it with `permissions=0` is enough:
+looking up a member needs no permission bits. Thanks to the Server Members intent, nearly every
+check is a cache hit. A miss still gets one REST lookup before anyone is reported `not_member`.
 
 ## Bootstrap & permissions
 
